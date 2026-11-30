@@ -4,7 +4,7 @@ import { created, ok } from '../../common/api-response';
 import { parseBody, pathUuid, ValidationError } from '../../common/validation';
 import type { Container } from '../../container';
 import { CATALOG_ROLES } from '../../routes';
-import { GootenImportSchema, GootenLinkUpdateSchema, GootenSubmitSchema } from './gooten.service';
+import { GOOTEN_CATALOG_SHOW, GootenImportSchema, GootenLinkUpdateSchema, GootenSubmitSchema, type GootenCatalogShow } from './gooten.service';
 
 /**
  * Admin › Vendors › Gooten. Catalog staff browse Gooten's catalog and import
@@ -30,7 +30,11 @@ export function gootenRoutes(c: Container): Router {
     res.json(ok(await svc.status()));
   });
   r.get('/vendors/gooten/catalog', ...staff, async (req, res) => {
-    res.json(ok(await svc.listCatalog(text(req.query.search), text(req.query.category))));
+    const show = text(req.query.show);
+    if (show !== undefined && !(GOOTEN_CATALOG_SHOW as readonly string[]).includes(show)) {
+      throw new ValidationError({ show: `must be one of ${GOOTEN_CATALOG_SHOW.join(', ')}` });
+    }
+    res.json(ok(await svc.listCatalog(text(req.query.search), text(req.query.category), show as GootenCatalogShow | undefined)));
   });
   r.get('/vendors/gooten/catalog/:productId', ...staff, async (req, res) => {
     res.json(ok(await svc.catalogProduct(productId(req.params.productId))));

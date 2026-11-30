@@ -38,6 +38,8 @@ export interface ProviderSpec {
   settings: SettingSpec[];
   /** What the integration's tab offers, shown when choosing a provider. */
   features: string[];
+  /** Has a catalog adapter: its products are imported into ours (VendorProductLink.vendor = id). */
+  catalog?: boolean;
 }
 
 export const PROVIDERS: Record<string, ProviderSpec> = {
@@ -46,6 +48,7 @@ export const PROVIDERS: Record<string, ProviderSpec> = {
     label: 'Gooten',
     description: 'Print-on-demand: import products into the catalog and send orders for Gooten to print and ship.',
     single: true,
+    catalog: true,
     defaultBaseUrl: 'https://api.print.io/api/v/5/source/api',
     baseUrlRequired: true,
     secrets: [

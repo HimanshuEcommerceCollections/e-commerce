@@ -208,6 +208,32 @@ describe('Gooten vendor integration', () => {
     linkId = link.id;
   });
 
+  it('marks the products in our catalog and counts them on the tab and in API integrations', async () => {
+    const catalogRow = async (show?: string) =>
+      (await as(catalog).get(`${BASE}/catalog`).query({ search: `mug ${run}`, ...(show && { show }) })).body.data;
+    const all = await catalogRow();
+    expect(all.products).toEqual([expect.objectContaining({ id: PRODUCT_ID, importedParentId: parentId, live: true })]);
+    expect(all.counts).toEqual({ all: 1, inCatalog: 1, notImported: 0 });
+    expect((await catalogRow('imported')).products).toHaveLength(1);
+    expect((await catalogRow('not-imported')).products).toHaveLength(0);
+    expect((await as(catalog).get(`${BASE}/catalog`).query({ show: 'bogus' })).status).toBe(400);
+
+    const counts = async () => {
+      const status = (await as(catalog).get(`${BASE}/status`)).body.data;
+      const row = (await as(admin).get('/api/admin/integrations')).body.data.find((i: { slug: string }) => i.slug === 'gooten');
+      expect(row.products).toEqual({ inCatalog: status.importedProducts, live: status.liveProducts });
+      return row.products as { inCatalog: number; live: number };
+    };
+    const before = await counts();
+    expect(before.live).toBeGreaterThanOrEqual(1);
+
+    // Taken off sale: still in our catalog, no longer live.
+    await prisma.product.updateMany({ where: { parentId }, data: { status: 'INACTIVE' } });
+    expect((await catalogRow()).products[0]).toMatchObject({ importedParentId: parentId, live: false });
+    expect(await counts()).toEqual({ inCatalog: before.inCatalog, live: before.live - 1 });
+    await prisma.product.updateMany({ where: { parentId }, data: { status: 'ACTIVE' } });
+  });
+
   it('keeps orders admin-only', async () => {
     expect((await as(catalog).get(`${BASE}/orders`)).status).toBe(403);
   });

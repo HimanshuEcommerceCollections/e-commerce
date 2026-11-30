@@ -76,6 +76,9 @@ describe('API integrations', () => {
     });
     expect(res.status).toBe(201);
     slug = res.body.data.slug;
+    // No catalog adapter: no product counts.
+    const listed = (await as(admin).get('/api/admin/integrations')).body.data.find((i: { slug: string }) => i.slug === slug);
+    expect(listed.products).toBeNull();
     expect(slug).toBe(`acme-supply-${run}`);
     expect(res.body.data).toMatchObject({
       provider: 'CUSTOM',

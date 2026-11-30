@@ -30,3 +30,20 @@ export async function liveProductTotal(db: Db, merchantIds: string[]): Promise<n
   if (!ids.length) return 0;
   return db.parentProduct.count({ where: { ...LIVE_PARENT, merchantId: { in: ids } } });
 }
+
+export interface VendorProductCounts {
+  /** Vendor products imported into our catalog (not deleted). */
+  inCatalog: number;
+  /** Of those, live on the storefront now. */
+  live: number;
+}
+
+/** Per vendor (VendorProductLink.vendor, e.g. GOOTEN): its products in our catalog and live on the storefront. */
+export async function vendorProductCounts(db: Db): Promise<Map<string, VendorProductCounts>> {
+  const [all, live] = await Promise.all([
+    db.vendorProductLink.groupBy({ by: ['vendor'], where: { parent: { deleted: false } }, _count: { _all: true } }),
+    db.vendorProductLink.groupBy({ by: ['vendor'], where: { parent: LIVE_PARENT }, _count: { _all: true } }),
+  ]);
+  const liveBy = new Map(live.map((g) => [g.vendor, g._count._all]));
+  return new Map(all.map((g) => [g.vendor, { inCatalog: g._count._all, live: liveBy.get(g.vendor) ?? 0 }]));
+}
