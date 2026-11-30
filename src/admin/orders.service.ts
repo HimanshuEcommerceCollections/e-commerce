@@ -16,7 +16,10 @@ import { orderBy, skipTake, toPage, type Pageable } from '../common/pagination';
 import { isUuid, oneOf, optionalString } from '../common/validation';
 import type { Config } from '../config';
 import { TX, type Db } from '../db';
+import { orderFirstName, orderUrl } from '../notify/email-data';
+import { day, type EmailData, type EmailName } from '../notify/email-render';
 import type { Mailer } from '../notify/mailer';
+import { orderCancelledMail } from '../order/order-emails';
 import { recordOrderEvent } from '../order/order-events';
 import { normalizeOrderNumber } from '../order/order-number';
 import { ORDER_DETAIL_INCLUDE, orderView, toOrderResponse, toShipmentResponse } from '../order/order.mapper';
@@ -292,7 +295,7 @@ export class AdminOrderService {
   async createShipment(orderId: string, input: z.output<typeof CreateShipmentSchema>, actor: string) {
     const order = await this.prisma.order.findFirst({
       where: { id: orderId, deleted: false },
-      include: { items: { where: { deleted: false } }, user: { select: { email: true } } },
+      include: { items: { where: { deleted: false } }, user: { select: { email: true, fullName: true } } },
     });
     if (!order) throw new OrderNotFoundError(orderId);
     if (!FULFILLABLE.includes(order.status as OrderStatus)) {
@@ -350,12 +353,14 @@ export class AdminOrderService {
       return created;
     }, TX.default);
 
-    await this.notify(order, 'ORDER_SHIPPED', `Your order ${order.orderNumber} has shipped`, [
-      `Good news: your order ${order.orderNumber} is on its way.`,
-      `Carrier: ${label.carrier}${label.service ? ` (${label.service})` : ''}`,
-      `Tracking number: ${label.trackingNumber}`,
-      label.trackingUrl ? `Track it: ${label.trackingUrl}` : `Track it: ${this.config.store.appBaseUrl}/track?o=${order.orderNumber}`,
-    ]);
+    const speed = order.shippingMethod === 'EXPRESS' ? this.config.shipping.express : this.config.shipping.standard;
+    await this.notify(order, 'ORDER_SHIPPED', '03-order-shipped', {
+      carrier: label.carrier,
+      service: label.service ?? '',
+      tracking_number: label.trackingNumber,
+      tracking_url: label.trackingUrl || orderUrl(order, this.config.store.appBaseUrl),
+      estimated_delivery: speed ? `By ${day(addBusinessDays(new Date(), speed.maxDays))}` : '',
+    });
     return toAdminShipment(shipment);
   }
 
@@ -366,7 +371,7 @@ export class AdminOrderService {
   async addTrackingEvent(shipmentId: string, input: z.output<typeof TrackingEventSchema>, actor: string) {
     const shipment = await this.prisma.shipment.findUnique({
       where: { id: shipmentId },
-      include: { order: { include: { user: { select: { email: true } } } } },
+      include: { order: { include: { user: { select: { email: true, fullName: true } } } } },
     });
     if (!shipment || shipment.order.deleted) throw new DomainError(404, `Shipment ${shipmentId} was not found`);
     const status = input.status as ShipmentStatus;
@@ -400,10 +405,11 @@ export class AdminOrderService {
     }, TX.default);
 
     if (delivered) {
-      await this.notify(order, 'ORDER_DELIVERED', `Your order ${order.orderNumber} was delivered`, [
-        `Your order ${order.orderNumber} was delivered${input.location ? ` (${input.location})` : ''}.`,
-        `Something not right? You can return items within ${this.config.returns.windowDays} days: ${this.config.store.appBaseUrl}/account`,
-      ]);
+      await this.notify(order, 'ORDER_DELIVERED', '04-order-delivered', {
+        delivery_location: input.location ?? '',
+        return_days: this.config.returns.windowDays,
+        account_url: orderUrl(order, this.config.store.appBaseUrl),
+      });
     }
     const updated = await this.prisma.shipment.findUniqueOrThrow({ where: { id: shipmentId }, include: { events: true } });
     return toAdminShipment(updated);
@@ -424,7 +430,7 @@ export class AdminOrderService {
       await lockOrderRow(tx, orderId);
       const order = await tx.order.findFirst({
         where: { id: orderId, deleted: false },
-        include: { items: { where: { deleted: false } }, user: { select: { email: true } } },
+        include: { items: { where: { deleted: false } }, user: { select: { email: true, fullName: true } } },
       });
       if (!order) throw new OrderNotFoundError(orderId);
       if (!CANCELLABLE.includes(order.status as OrderStatus)) {
@@ -463,32 +469,61 @@ export class AdminOrderService {
     }, TX.checkout);
 
     const { order, refunded } = result;
-    await this.notify(order, 'ORDER_CANCELLED', `Your order ${order.orderNumber} was cancelled`, [
-      `Your order ${order.orderNumber} has been cancelled.`,
-      refunded
-        ? `We've refunded ${refunded.toFixed(2)} ${order.currency} to your original payment method; it can take 5–10 business days to appear.`
-        : 'You have not been charged.',
-    ]);
+    const to = order.customerEmail ?? order.user?.email;
+    if (to) {
+      const mail = orderCancelledMail(
+        { ...order, cancellationReason: input.reason?.trim() || null },
+        { storeName: this.config.store.name, appBaseUrl: this.config.store.appBaseUrl },
+        refunded !== null,
+        refunded ?? undefined,
+      );
+      await this.mailer.send({ ...mail, to });
+    }
     return this.get(orderId);
   }
 
+  /** A designed order email to the order's address; the greeting and order link are filled here. */
   private async notify(
-    order: { id: string; orderNumber: string; userId: string | null; customerEmail: string | null; user: { email: string } | null },
+    order: {
+      id: string;
+      orderNumber: string;
+      userId: string | null;
+      customerEmail: string | null;
+      shipRecipientName: string;
+      user: { email: string; fullName: string } | null;
+    },
     template: NotificationTemplate,
-    subject: string,
-    lines: string[],
+    email: EmailName,
+    data: EmailData,
   ) {
     const to = order.customerEmail ?? order.user?.email;
     if (!to) return;
     await this.mailer.send({
       template,
       to,
-      subject,
-      body: [...lines, '', this.config.store.name].join('\n'),
+      email,
+      data: {
+        first_name: orderFirstName(order, order.user?.fullName),
+        order: order.orderNumber,
+        order_url: orderUrl(order, this.config.store.appBaseUrl),
+        ...data,
+      },
       orderId: order.id,
       userId: order.userId,
     });
   }
+}
+
+/** `n` working days (Mon–Fri) after `from`. */
+function addBusinessDays(from: Date, n: number): Date {
+  const d = new Date(from);
+  let left = n;
+  while (left > 0) {
+    d.setUTCDate(d.getUTCDate() + 1);
+    const wd = d.getUTCDay();
+    if (wd !== 0 && wd !== 6) left--;
+  }
+  return d;
 }
 
 const DEFAULT_SCAN_TEXT: Record<ShipmentStatus, string> = {

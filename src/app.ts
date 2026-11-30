@@ -14,6 +14,7 @@ import { adminPromotionRoutes } from './admin/promotions.routes';
 import { adminPayoutRoutes } from './admin/payouts.routes';
 import { adminSellerTicketRoutes } from './seller/tickets.routes';
 import { adminCrmRoutes } from './crm/crm.routes';
+import { myTicketRoutes } from './crm/my-tickets.routes';
 import { adminReviewRoutes } from './admin/reviews.routes';
 import { adminGiftCardRoutes } from './admin/gift-cards.routes';
 import { accountShoppingRoutes, productReviewRoutes, reviewRoutes } from './account/account-shopping.routes';
@@ -38,6 +39,7 @@ import {
   storeRoutes,
 } from './routes';
 import { gootenRoutes } from './vendor/gooten/gooten.routes';
+import { personalizeRoutes } from './personalize/personalize.routes';
 import { integrationRoutes } from './integrations/integration.routes';
 import { adminSupplierRoutes, sellerDocumentRoutes, sellerOnboardingRoutes } from './supplier/supplier.routes';
 
@@ -81,8 +83,10 @@ export function createApp(c: Container): Express {
   app.use('/api/reviews', reviewRoutes(c));
   app.use('/api/catalog', catalogRoutes(c));
   app.use('/api/users/me/addresses', addressRoutes(c));
+  app.use('/api/users/me/tickets', myTicketRoutes(c));
   app.use('/api/users/me', accountShoppingRoutes(c));
   app.use('/api/users/me', accountRoutes(c));
+  app.use('/api/personalize', personalizeRoutes(c));
   app.use('/api/cart', cartRoutes(c));
   app.use('/api/checkout', checkoutRoutes(c));
   // Public, so before the signed-in order routes.

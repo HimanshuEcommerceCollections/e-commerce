@@ -1,4 +1,4 @@
-import { Prisma, type Promotion } from '@prisma/client';
+import { Prisma, type PodDesign, type Promotion } from '@prisma/client';
 import { money } from '../common/api-response';
 import type { ShippingMethod } from '../common/enums';
 import type { Db } from '../db';
@@ -31,6 +31,8 @@ export type CartProduct = Prisma.ProductGetPayload<{ include: typeof CART_PRODUC
 export interface CartLine {
   product: CartProduct;
   quantity: number;
+  /** A personalized line's design (print on demand). */
+  design?: PodDesign | null;
 }
 
 /** Live (not deleted) products by id, with images. Unknown ids are simply absent. */
@@ -69,7 +71,7 @@ export interface PricedCart {
 }
 
 function toCartItem(line: CartLine, amounts: ReturnType<typeof lineAmounts> | null, rules: PricingRules, destination?: TaxDestination | null) {
-  const { product, quantity } = line;
+  const { product, quantity, design } = line;
   const zero = new Prisma.Decimal(0);
   // Unavailable lines stay visible but count for nothing.
   const available = amounts !== null;
@@ -85,7 +87,10 @@ function toCartItem(line: CartLine, amounts: ReturnType<typeof lineAmounts> | nu
     color: product.color,
     size: product.size,
     urlSlug: product.urlSlug,
-    primaryImageUrl: primaryImageUrl(product.images),
+    // A personalized line shows the shopper's design.
+    primaryImageUrl: design ? design.vendorPreviewUrl ?? design.previewUrl : primaryImageUrl(product.images),
+    designId: design?.id ?? null,
+    personalization: design ? { designId: design.id, previewUrl: design.previewUrl, vendorPreviewUrl: design.vendorPreviewUrl } : null,
     unitPrice: money(product.price),
     mrp: product.mrp === null ? null : money(product.mrp),
     taxRate: Number(shown.taxRate),
@@ -188,9 +193,16 @@ export function toCheckoutQuote(
   };
 }
 
-/** Same product twice in one request counts once, with the quantities added. */
-export function mergeLineInputs(items: { productId: string; quantity: number }[]) {
-  const merged = new Map<string, number>();
-  for (const i of items) merged.set(i.productId, (merged.get(i.productId) ?? 0) + i.quantity);
-  return [...merged].map(([productId, quantity]) => ({ productId, quantity }));
+/** A line's identity: the product, and its design when personalized. */
+export const lineKey = (l: { productId: string; designId?: string | null }) => `${l.productId}|${l.designId ?? ''}`;
+
+/** Same product (and design) twice in one request counts once, with the quantities added. */
+export function mergeLineInputs(items: { productId: string; quantity: number; designId?: string | null }[]) {
+  const merged = new Map<string, { productId: string; quantity: number; designId: string | null }>();
+  for (const i of items) {
+    const key = lineKey(i);
+    const prev = merged.get(key);
+    merged.set(key, { productId: i.productId, designId: i.designId ?? null, quantity: (prev?.quantity ?? 0) + i.quantity });
+  }
+  return [...merged.values()];
 }

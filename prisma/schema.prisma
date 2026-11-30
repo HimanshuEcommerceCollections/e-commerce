@@ -240,6 +240,8 @@ model CartItem {
   cartId    String   @map("cart_id") @db.Uuid
   productId String   @map("product_id") @db.Uuid
   quantity  Int
+  /// A personalized line's design; one live line per (product, design).
+  designId  String?  @map("design_id") @db.Uuid
   cart      Cart     @relation(fields: [cartId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_cart_items_cart")
   product   Product  @relation(fields: [productId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_cart_items_product")
 
@@ -369,6 +371,8 @@ model OrderItem {
   size             String?  @db.VarChar(50)
   /// The SKU's MRP when bought, if above the price ("was" price).
   mrp              Decimal? @db.Decimal(12, 2)
+  /// Personalized line: the shopper's design, whose print file goes to the vendor.
+  designId         String?  @map("design_id") @db.Uuid
   order            Order    @relation(fields: [orderId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_order_items_order")
 
   returnItems OrderReturnItem[]
@@ -971,10 +975,40 @@ model VendorProductLink {
   printFileUrl    String?       @map("print_file_url") @db.VarChar(2048)
   markupPercent   Decimal       @map("markup_percent") @db.Decimal(6, 2)
   importedBy      String?       @map("imported_by") @db.VarChar(255)
+  /// Shoppers may upload their own artwork (print-on-demand personalization).
+  customizable    Boolean       @default(false)
+  /// Print area for the designer and the vendor: {vendorSku, spaceId, width,
+  /// height, dpi, mockupUrl, area: {x, y, w, h} as fractions of the mockup}.
+  printSpec       Json?         @map("print_spec")
   parent          ParentProduct @relation(fields: [parentProductId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_vendor_product_links_parent")
 
   @@index([vendor, vendorProductId], map: "idx_vendor_product_links_vendor_product")
   @@map("vendor_product_links")
+}
+
+/// A shopper's personalization of a print-on-demand product: the print-ready
+/// file sent to the vendor and the preview shown in cart and orders. Guests
+/// create them too (userId null); the unguessable id is their handle on it.
+model PodDesign {
+  id               String   @id @default(uuid()) @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  parentProductId  String   @map("parent_product_id") @db.Uuid
+  userId           String?  @map("user_id") @db.Uuid
+  /// Print-ready PNG at the print area's pixel size.
+  printFileUrl     String   @map("print_file_url") @db.VarChar(2048)
+  printWidth       Int      @map("print_width")
+  printHeight      Int      @map("print_height")
+  /// Mockup rendered in the shopper's browser.
+  previewUrl       String   @map("preview_url") @db.VarChar(2048)
+  /// {scale, x, y, rotation, text} as the designer left it.
+  placement        Json     @default("{}")
+  /// Mockup rendered by Gooten (productpreview); filled in the background.
+  vendorPreviewUrl String?  @map("vendor_preview_url") @db.VarChar(2048)
+  vendorSku        String?  @map("vendor_sku") @db.VarChar(200)
+
+  @@index([parentProductId], map: "idx_pod_designs_parent")
+  @@index([createdAt], map: "idx_pod_designs_created")
+  @@map("pod_designs")
 }
 
 /// One attempt to hand an order's vendor items to the vendor.

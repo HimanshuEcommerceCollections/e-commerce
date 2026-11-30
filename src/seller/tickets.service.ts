@@ -247,15 +247,15 @@ export class SellerTicketService {
       await this.mailer.send({
         template: 'SUPPORT_TICKET',
         to: merchant.email,
-        subject: input.resolve ? `${t.reference} resolved: ${t.subject}` : `New reply on ${t.reference}: ${t.subject}`,
-        body: [
-          input.resolve ? `${staff.name} marked your ticket ${t.reference} as resolved.` : `${staff.name} (${t.team}) replied to your ticket ${t.reference}:`,
-          ...(body ? ['', body] : []),
-          '',
-          `Reply in the Seller Portal: ${this.config.store.appBaseUrl}/merchant/support/${t.reference}`,
-          '',
-          this.config.store.name,
-        ].join('\n'),
+        email: input.resolve ? '20b-seller-ticket-resolved' : '20a-seller-ticket-reply',
+        data: {
+          ref: t.reference,
+          subject: t.subject,
+          reply: body ?? '',
+          staff_name: staff.name,
+          staff_team: t.team,
+          ticket_url: `${this.config.store.appBaseUrl}/merchant/support/${encodeURIComponent(t.reference)}`,
+        },
         userId: t.merchantId,
       });
     }

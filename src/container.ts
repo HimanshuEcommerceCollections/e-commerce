@@ -54,6 +54,7 @@ import { AddressService } from './user/address.service';
 import { IntegrationService } from './integrations/integration.service';
 import { SecretBox } from './integrations/secret-box';
 import { GootenService } from './vendor/gooten/gooten.service';
+import { PersonalizeService } from './personalize/personalize.service';
 import { SupplierOnboardingService } from './supplier/onboarding.service';
 import { SellerOrderService } from './seller/seller-orders.service';
 import { SellerTicketService } from './seller/tickets.service';
@@ -144,6 +145,8 @@ export interface Container {
   integrations: IntegrationService;
   /** Gooten print-on-demand vendor: catalog import and order hand-off. */
   gooten: GootenService;
+  /** Print-on-demand personalization: shoppers' artwork, previews and designs. */
+  personalize: PersonalizeService;
   /** Supplier onboarding: applications, screening, scorecard, documents, approval and suspension. */
   supplierOnboarding: SupplierOnboardingService;
   /** Sellers' orders: ship, cancel, returns, earnings and weekly payouts. */
@@ -189,10 +192,12 @@ export function createContainer(
   const customerReturns = new CustomerReturnService(prisma, config);
   const catalogAdmin = new CatalogAdminService(prisma, catalogImport, imageChecks, config.inventory.lowStockThreshold);
   const integrations = new IntegrationService(prisma, new SecretBox(config.integrations.encryptionKey), config.integrations.timeoutMs);
+  const gooten = new GootenService(prisma, integrations, catalogAdmin, config.integrations.timeoutMs, config.order.currency);
   const audit = new AuditService(prisma);
   const adminOrders = new AdminOrderService(prisma, gateway, orders, shipping, mailer, config);
   const adminReturns = new AdminReturnService(prisma, gateway, mailer, config);
   const sellerTickets = new SellerTicketService(prisma, mailer, config);
+  const support = new SupportService(prisma, mailer, config);
   const submissions = new SellerSubmissionService(prisma, catalogReader, catalogImport, catalogExport, imageChecks, mailer, config, audit);
 
   return {
@@ -203,7 +208,7 @@ export function createContainer(
     auth,
     addresses: new AddressService(prisma, config.address.maxPerUser),
     accounts: new AccountService(prisma, auth, sessions),
-    support: new SupportService(prisma, mailer, config),
+    support,
     analytics,
     categories: new CategoryService(prisma),
     products: new ProductService(prisma, imageUploads),
@@ -229,7 +234,7 @@ export function createContainer(
     adminReturns,
     sellerOrders: new SellerOrderService(prisma, adminOrders, adminReturns),
     sellerTickets,
-    crm: createCrm(prisma, config, mailer, sellerTickets),
+    crm: createCrm(prisma, config, mailer, sellerTickets, support),
     adminCustomers: new AdminCustomerService(prisma),
     adminInbox: new AdminInboxService(prisma),
     adminPromotions: new AdminPromotionService(prisma),
@@ -254,7 +259,8 @@ export function createContainer(
     paymentMethods,
     privacy: new PrivacyService(prisma, mailer, config, sessions, paymentMethods),
     integrations,
-    gooten: new GootenService(prisma, integrations, catalogAdmin, config.integrations.timeoutMs, config.order.currency),
+    gooten,
+    personalize: new PersonalizeService(prisma, imageUploads, gooten),
     supplierOnboarding: new SupplierOnboardingService(prisma, mailer, auth, config, audit),
   };
 }

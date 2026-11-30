@@ -223,6 +223,8 @@ export class ImageUploadService {
          AND NOT EXISTS (SELECT 1 FROM product_images pi WHERE pi.storage_key = iu.storage_key)
          AND NOT EXISTS (SELECT 1 FROM product_images pi WHERE pi.url = iu.url)
          AND NOT EXISTS (SELECT 1 FROM order_items oi WHERE oi.image_url = iu.url)
+         AND NOT EXISTS (SELECT 1 FROM pod_designs d WHERE d.print_file_url = iu.url)
+         AND NOT EXISTS (SELECT 1 FROM pod_designs d WHERE d.preview_url = iu.url)
          AND NOT EXISTS (SELECT 1 FROM parent_products pp WHERE pp.lifestyle_image_url = iu.url)
          AND NOT EXISTS (SELECT 1 FROM parent_products pp WHERE pp.size_chart_url = iu.url)
          AND NOT EXISTS (SELECT 1 FROM parent_products pp WHERE pp.infographic_url = iu.url)

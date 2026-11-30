@@ -9,6 +9,7 @@ import { skipTake, toPage, type Pageable } from '../common/pagination';
 import { decimal } from '../common/validation';
 import type { Config } from '../config';
 import { TX } from '../db';
+import { firstName, money as formatMoney } from '../notify/email-render';
 import type { Mailer } from '../notify/mailer';
 import { applyStoreCredit } from './store-credit.service';
 
@@ -118,10 +119,14 @@ export class GiftCardService {
       template: 'GIFT_CARD',
       to: user.email,
       userId: user.id,
-      subject: `${this.config.store.name}: gift card added`,
-      body:
-        `A ${card.initialAmount.toFixed(2)} ${card.currency} gift card (ending in ${card.last4}) is now in your store credit.\n\n` +
-        `Your balance: ${balance.toFixed(2)} ${card.currency}. See it any time: ${this.config.store.appBaseUrl}/account/gift-cards`,
+      email: '15-gift-card-added',
+      data: {
+        first_name: firstName(user.fullName),
+        amount: formatMoney(card.initialAmount, card.currency),
+        last4: card.last4,
+        balance: formatMoney(balance, card.currency),
+        gift_cards_url: `${this.config.store.appBaseUrl}/account#credit`,
+      },
     });
     return { added: money(card.initialAmount), balance: money(balance) };
   }

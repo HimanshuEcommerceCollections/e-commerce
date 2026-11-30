@@ -13,6 +13,7 @@ import {
   CartItemUpdateSchema,
   CartLinesBodySchema,
   CartPreviewSchema,
+  DesignIdQuerySchema,
   PromoValidateSchema,
 } from './cart/cart.service';
 import { created, noContent, ok } from './common/api-response';
@@ -205,11 +206,13 @@ export function cartRoutes(c: Container): Router {
   r.put('/items/:productId', async (req, res) => {
     const productId = pathUuid(req.params.productId, 'productId');
     const { quantity } = parseBody(CartItemUpdateSchema, req.body);
-    const data = await c.cart.updateItem(assertRole(req, 'ROLE_CUSTOMER').id, productId, quantity);
+    const { designId } = parseBody(DesignIdQuerySchema, req.query);
+    const data = await c.cart.updateItem(assertRole(req, 'ROLE_CUSTOMER').id, productId, quantity, designId ?? null);
     res.json(ok(data, 'Cart item updated'));
   });
   r.delete('/items/:productId', customer, async (req, res) => {
-    await c.cart.removeItem(currentUser(req).id, pathUuid(req.params.productId, 'productId'));
+    const { designId } = parseBody(DesignIdQuerySchema, req.query);
+    await c.cart.removeItem(currentUser(req).id, pathUuid(req.params.productId, 'productId'), designId ?? null);
     res.json(noContent('Item removed from cart'));
   });
   r.delete('/', customer, async (req, res) => {

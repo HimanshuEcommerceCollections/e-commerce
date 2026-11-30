@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomInt } from 'node:crypto';
-import { Prisma, type PrismaClient } from '@prisma/client';
+import { Prisma, type PodDesign, type PrismaClient } from '@prisma/client';
 import { z } from 'zod';
+import { assertDesignFits, assertPlainAllowed } from '../personalize/personalize.service';
 import { reconcileProviderRefund } from '../admin/refund-reconciliation';
 import type { AnalyticsService } from '../analytics/analytics.service';
 import { CART_PRODUCT_INCLUDE, type CartProduct } from '../cart/cart-pricing';
@@ -42,6 +43,7 @@ import { promoCodeField, resolvePromotion } from '../promo/promotion.service';
 import { checkUsAddress, isPoBox, normalizeState, saveCheckoutAddress, US_ZIP } from '../user/address.service';
 import { TaxDestinationSchema } from '../cart/cart.service';
 import {
+  invoiceMail,
   orderCancelledMail,
   orderPlacedMail,
   paymentReceivedMail,
@@ -604,7 +606,7 @@ export class OrderService implements PaymentEventHandler {
         if (!cart) throw new EmptyCartError();
         const items = await tx.cartItem.findMany({ where: { cartId: cart.id, deleted: false }, orderBy: { createdAt: 'asc' } });
         if (!items.length) throw new EmptyCartError();
-        requested = items.map((i) => ({ productId: i.productId, quantity: i.quantity }));
+        requested = items.map((i) => ({ productId: i.productId, quantity: i.quantity, designId: i.designId }));
         cartItemIds = items.map((i) => i.id);
       } else {
         requested = p.source.items;
@@ -619,10 +621,13 @@ export class OrderService implements PaymentEventHandler {
         throw new ValidationError({ 'shippingAddress.addressLine1': "We can't ship Express to a P.O. box." });
       }
 
-      const bought: { product: CartProduct; quantity: number }[] = [];
+      const bought: { product: CartProduct; quantity: number; design: PodDesign | null }[] = [];
       for (const item of requested) {
         const product = await findProduct(tx, item.productId);
         if (!product || product.status !== 'ACTIVE') throw new ProductUnavailableError(item.productId);
+        // Print on demand: the shopper's design must be for this product.
+        const design = item.designId ? await assertDesignFits(tx, item.designId, product) : null;
+        if (!design) await assertPlainAllowed(tx, product);
         // false: a concurrent buyer took the last units (or there never were enough).
         const taken = await takeStock(tx, product.id, item.quantity, {
           source: 'ORDER',
@@ -630,7 +635,7 @@ export class OrderService implements PaymentEventHandler {
           actor: p.actor,
         });
         if (!taken) throw new OutOfStockError(product.name);
-        bought.push({ product, quantity: item.quantity });
+        bought.push({ product, quantity: item.quantity, design });
       }
 
       // The code is checked again here (an invalid one is a 400 on promoCode),
@@ -645,7 +650,7 @@ export class OrderService implements PaymentEventHandler {
         this.rules,
         { promo, destination: { state: address.state, postalCode: address.postalCode } },
       );
-      const lines: { product: CartProduct; quantity: number; amounts: LineAmounts }[] = bought.map((l, i) => ({
+      const lines: { product: CartProduct; quantity: number; design: PodDesign | null; amounts: LineAmounts }[] = bought.map((l, i) => ({
         ...l,
         amounts: priced.lines[i],
       }));
@@ -688,7 +693,7 @@ export class OrderService implements PaymentEventHandler {
           billAddressLine1: p.billing.addressLine1,
           billPostalCode: p.billing.postalCode,
           items: {
-            create: lines.map(({ product, quantity, amounts }) => ({
+            create: lines.map(({ product, quantity, design, amounts }) => ({
               mrp: product.mrp && product.mrp.gt(product.price) ? product.mrp : null,
               productId: product.id,
               merchantId: product.merchantId,
@@ -700,7 +705,9 @@ export class OrderService implements PaymentEventHandler {
               taxCode: product.taxCode,
               taxRate: amounts.taxRate,
               taxAmount: amounts.taxAmount,
-              imageUrl: primaryImageUrl(product.images),
+              // A personalized line keeps the shopper's preview as its thumbnail.
+              imageUrl: design ? design.vendorPreviewUrl ?? design.previewUrl : primaryImageUrl(product.images),
+              designId: design?.id ?? null,
               variantName: product.variantName,
               color: product.color,
               size: product.size,
@@ -772,33 +779,7 @@ export class OrderService implements PaymentEventHandler {
   /** "Email invoice": the order's invoice, sent to the order's email (a logged notification). */
   async emailInvoice(user: { id: string; email: string }, idOrNumber: string) {
     const order = await findOwned(this.prisma, user.id, idOrNumber);
-    const c = order.currency;
-    const lines = order.items.map(
-      (i) => `${i.quantity} × ${i.productName}${i.variantName ? ` (${i.variantName})` : ''} — ${i.lineTotal.toFixed(2)} ${c}`,
-    );
-    await this.mailer.send({
-      template: 'ORDER_INVOICE',
-      to: order.customerEmail ?? user.email,
-      subject: `Invoice for order ${order.orderNumber}`,
-      body: [
-        `Invoice for order ${order.orderNumber} (placed ${order.createdAt.toISOString().slice(0, 10)})`,
-        '',
-        ...lines,
-        '',
-        `Subtotal: ${order.subtotal.toFixed(2)} ${c}`,
-        ...(order.discountTotal.gt(0) ? [`Discount: -${order.discountTotal.toFixed(2)} ${c}`] : []),
-        `Shipping: ${order.shippingTotal.toFixed(2)} ${c}`,
-        `Tax: ${order.taxTotal.toFixed(2)} ${c}`,
-        `Total: ${order.grandTotal.toFixed(2)} ${c}`,
-        ...(order.refundedTotal.gt(0) ? [`Refunded: ${order.refundedTotal.toFixed(2)} ${c}`] : []),
-        '',
-        `Ship to: ${order.shipRecipientName}, ${order.shipAddressLine1}, ${order.shipCity}, ${order.shipState} ${order.shipPostalCode}`,
-        '',
-        this.mail.storeName,
-      ].join('\n'),
-      orderId: order.id,
-      userId: user.id,
-    });
+    await this.mailer.send(invoiceMail(order, this.mail, order.customerEmail ?? user.email, user.id));
   }
 
   /** By id or order number (EC-1234567, typed any way). */
@@ -906,7 +887,17 @@ export class OrderService implements PaymentEventHandler {
       return { order, ret };
     }, TX.default);
 
-    await this.mailer.send(returnRequestedMail(created.order, this.mail, created.ret.rmaNumber));
+    await this.mailer.send(
+      returnRequestedMail(
+        created.order,
+        this.mail,
+        created.ret.rmaNumber,
+        created.ret.items.flatMap((r) => {
+          const item = created.order.items.find((i) => i.id === r.orderItemId);
+          return item ? [{ item, quantity: r.quantity }] : [];
+        }),
+      ),
+    );
     return toReturnResponse(created.ret, created.order.items, this.view, created.order);
   }
 
@@ -1201,11 +1192,16 @@ function normalizeAddress(a: ShippingAddressInput): AddressSnapshot {
 
 /** Same product twice counts once, quantities added; sorted so the request hash is stable. */
 function mergeLines(items: CartLineInput[]): CartLineInput[] {
-  const merged = new Map<string, number>();
-  for (const i of items) merged.set(i.productId, (merged.get(i.productId) ?? 0) + i.quantity);
+  const merged = new Map<string, CartLineInput>();
+  for (const i of items) {
+    const key = `${i.productId}|${i.designId ?? ''}`;
+    const prev = merged.get(key);
+    // designId only when set, so plain lines keep their earlier hash.
+    merged.set(key, { productId: i.productId, quantity: (prev?.quantity ?? 0) + i.quantity, ...(i.designId ? { designId: i.designId } : {}) });
+  }
   return [...merged]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([productId, quantity]) => ({ productId, quantity }));
+    .map(([, line]) => line);
 }
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');

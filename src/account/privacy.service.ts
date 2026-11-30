@@ -6,6 +6,7 @@ import { DomainError } from '../common/errors';
 import { requiredString, ValidationError } from '../common/validation';
 import type { Config } from '../config';
 import { TX } from '../db';
+import { firstName } from '../notify/email-render';
 import type { Mailer } from '../notify/mailer';
 import type { PaymentMethodService } from './payment-methods.service';
 import { recomputeRollup } from './reviews.service';
@@ -99,11 +100,12 @@ export class PrivacyService {
       template: 'DATA_EXPORT',
       to: user.email,
       userId: user.id,
-      subject: `${this.config.store.name}: your data is ready`,
-      body:
-        `The copy of your ${this.config.store.name} data you asked for is ready.\n\n` +
-        `Download it here while signed in (the link works for 7 days):\n${link}\n\n` +
-        `If you didn't ask for this, change your password and sign out other devices.`,
+      email: '13-data-export-ready',
+      data: {
+        first_name: firstName(user.fullName),
+        download_url: link,
+        account_url: `${this.config.store.appBaseUrl}/account#security`,
+      },
     });
     return toExportSummary(row);
   }
@@ -188,10 +190,8 @@ export class PrivacyService {
       template: 'ACCOUNT_DELETED',
       to: oldEmail,
       userId: user.id,
-      subject: `${this.config.store.name}: your account has been deleted`,
-      body:
-        `Your ${this.config.store.name} account has been closed and your personal details removed.\n\n` +
-        `We keep order records as the law requires. If you didn't ask for this, reply to this email right away.`,
+      email: '14-account-deleted',
+      data: { first_name: firstName(user.fullName), email: oldEmail },
     });
     return { email: oldEmail };
   }

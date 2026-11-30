@@ -99,11 +99,48 @@ export interface GootenOrderRequest {
     SKU: string;
     ShipCarrierMethodId: number;
     SourceId?: string;
-    Images: Array<{ Url: string; Index?: number }>;
+    Images: Array<{ Url: string; Index?: number; SpaceId?: string }>;
   }>;
   Payment: { PartnerBillingKey: string };
   IsInTestMode: boolean;
   SourceId?: string;
+}
+
+/** One layer of a template space; the print area is the Image layer that is printed. */
+export interface GootenTemplateLayer {
+  Id: string;
+  Type: string;
+  Description?: string;
+  ZIndex?: number;
+  X1: number;
+  X2: number;
+  Y1: number;
+  Y2: number;
+  IncludeInPrint?: boolean;
+  BackgroundImageUrl?: string;
+  OverlayImageUrl?: string;
+}
+
+/** GET producttemplates/?sku=: print spaces (and their pixel size) per template. */
+export interface GootenTemplates {
+  Options: Array<{
+    Name: string;
+    DPI?: number;
+    Format?: string;
+    ImageUrl?: string;
+    IsDefault?: boolean;
+    IsArchived?: boolean;
+    Spaces: Array<{ Id: string; Index?: number; Description?: string; Layers: GootenTemplateLayer[] }>;
+  }>;
+}
+
+/** POST productpreview/: mockup images, one per space. The URL may take a while to resolve. */
+export interface GootenPreviewRequest {
+  SKU: string;
+  Template: string;
+  Images: Array<{ Image: { Url: string; MaxFit?: string }; SpaceId?: string; LayerId?: string }>;
+  MaxWidth?: number;
+  MaxHeight?: number;
 }
 
 interface GootenErrorBody {
@@ -149,6 +186,14 @@ export class GootenClient {
       currencyCode,
       languageCode: 'en',
     });
+  }
+
+  productTemplates(sku: string) {
+    return this.get<GootenTemplates>('producttemplates/', { sku });
+  }
+
+  productPreview(body: GootenPreviewRequest) {
+    return this.send<{ Images?: Array<{ Url: string; SpaceId?: string }> }>('POST', 'productpreview/', {}, body);
   }
 
   shippingPrices(body: {
