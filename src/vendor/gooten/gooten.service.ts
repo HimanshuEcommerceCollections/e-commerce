@@ -7,6 +7,7 @@ import { PRODUCT_STATUSES } from '../../common/enums';
 import type { ConnectionResult, IntegrationService, ResolvedIntegration } from '../../integrations/integration.service';
 import { PROVIDERS } from '../../integrations/providers';
 import { recordOrderEvent } from '../../order/order-events';
+import { LIVE_PARENT, vendorProductCounts } from '../../product/live-products';
 import {
   GootenApiError,
   GootenClient,
@@ -17,6 +18,9 @@ import {
 } from './gooten.client';
 
 export const VENDOR = 'GOOTEN';
+
+export const GOOTEN_CATALOG_SHOW = ['all', 'imported', 'not-imported'] as const;
+export type GootenCatalogShow = (typeof GOOTEN_CATALOG_SHOW)[number];
 /** Print on demand: Gooten makes each unit when ordered, so stock never runs out. */
 export const POD_STOCK = 9999;
 const SKU_PREFIX = 'GT-';
@@ -187,8 +191,8 @@ export class GootenService {
   }
 
   async status() {
-    const [importedProducts, ordersSent, c] = await Promise.all([
-      this.prisma.vendorProductLink.count({ where: { vendor: VENDOR } }),
+    const [products, ordersSent, c] = await Promise.all([
+      vendorProductCounts(this.prisma).then((m) => m.get(VENDOR) ?? { inCatalog: 0, live: 0 }),
       this.prisma.vendorOrder.count({ where: { vendor: VENDOR, vendorOrderId: { not: null } } }),
       this.connection(),
     ]);
@@ -209,7 +213,9 @@ export class GootenService {
       testMode: c?.conn.testMode ?? true,
       currency: this.currency,
       connection,
-      importedProducts,
+      /** Gooten products in our catalog (not deleted), and of those, live on the storefront. */
+      importedProducts: products.inCatalog,
+      liveProducts: products.live,
       ordersSent,
     };
   }
@@ -243,16 +249,22 @@ export class GootenService {
     return p;
   }
 
-  /** Gooten's catalog, with the products we already sell marked. */
-  async listCatalog(search?: string, category?: string) {
-    const [products, links] = await Promise.all([
+  /**
+   * Gooten's catalog, with the products already in ours marked (and whether
+   * they are live on the storefront). `show` narrows to imported or not-imported
+   * products; `counts` are over the search and category, before `show`.
+   */
+  async listCatalog(search?: string, category?: string, show?: GootenCatalogShow) {
+    const [products, links, live] = await Promise.all([
       this.products(),
       this.prisma.vendorProductLink.findMany({
         where: { vendor: VENDOR, parent: { deleted: false } },
         select: { vendorProductId: true, parentProductId: true },
       }),
+      this.prisma.vendorProductLink.findMany({ where: { vendor: VENDOR, parent: LIVE_PARENT }, select: { vendorProductId: true } }),
     ]);
     const imported = new Map(links.map((l) => [l.vendorProductId, l.parentProductId]));
+    const liveIds = new Set(live.map((l) => l.vendorProductId));
     const q = search?.trim().toLowerCase();
     const categories = [...new Set(products.flatMap((p) => (p.Categories ?? []).map((c) => c.Name).filter((n): n is string => !!n)))].sort();
     const rows = products
@@ -267,9 +279,14 @@ export class GootenService {
         imageUrl: productImages(p)[0] ?? null,
         categories: (p.Categories ?? []).map((c) => c.Name).filter(Boolean),
         importedParentId: imported.get(String(p.Id)) ?? null,
+        /** In our catalog and live on the storefront now. */
+        live: liveIds.has(String(p.Id)),
       }))
       .sort((a, b) => a.name.localeCompare(b.name));
-    return { products: rows, categories, total: rows.length };
+    const inCatalog = rows.filter((r) => r.importedParentId).length;
+    const counts = { all: rows.length, inCatalog, notImported: rows.length - inCatalog };
+    const shown = show === 'imported' ? rows.filter((r) => r.importedParentId) : show === 'not-imported' ? rows.filter((r) => !r.importedParentId) : rows;
+    return { products: shown, categories, total: shown.length, counts };
   }
 
   async catalogProduct(productId: number) {

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { DomainError } from '../common/errors';
 import { ValidationError } from '../common/validation';
 import { PROVIDERS, PROVIDER_IDS, type ProviderSpec } from './providers';
+import { vendorProductCounts } from '../product/live-products';
 import type { SecretBox } from './secret-box';
 
 const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -181,8 +182,15 @@ export class IntegrationService {
   }
 
   async list() {
-    const rows = await this.prisma.integration.findMany({ orderBy: [{ provider: 'asc' }, { name: 'asc' }] });
-    return rows.map((r) => this.view(r));
+    const [rows, counts] = await Promise.all([
+      this.prisma.integration.findMany({ orderBy: [{ provider: 'asc' }, { name: 'asc' }] }),
+      vendorProductCounts(this.prisma),
+    ]);
+    // Products from this vendor in our catalog (null for providers without a catalog adapter).
+    return rows.map((r) => ({
+      ...this.view(r),
+      products: PROVIDERS[r.provider]?.catalog ? (counts.get(r.provider) ?? { inCatalog: 0, live: 0 }) : null,
+    }));
   }
 
   /** Sidebar tabs: enabled integrations, no secrets (catalog staff see these too). */
