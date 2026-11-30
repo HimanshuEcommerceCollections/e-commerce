@@ -14,6 +14,7 @@ import { adminPromotionRoutes } from './admin/promotions.routes';
 import { adminPayoutRoutes } from './admin/payouts.routes';
 import { adminSellerTicketRoutes } from './seller/tickets.routes';
 import { adminCrmRoutes } from './crm/crm.routes';
+import { myTicketRoutes } from './crm/my-tickets.routes';
 import { adminReviewRoutes } from './admin/reviews.routes';
 import { adminGiftCardRoutes } from './admin/gift-cards.routes';
 import { accountShoppingRoutes, productReviewRoutes, reviewRoutes } from './account/account-shopping.routes';
@@ -81,6 +82,7 @@ export function createApp(c: Container): Express {
   app.use('/api/reviews', reviewRoutes(c));
   app.use('/api/catalog', catalogRoutes(c));
   app.use('/api/users/me/addresses', addressRoutes(c));
+  app.use('/api/users/me/tickets', myTicketRoutes(c));
   app.use('/api/users/me', accountShoppingRoutes(c));
   app.use('/api/users/me', accountRoutes(c));
   app.use('/api/cart', cartRoutes(c));

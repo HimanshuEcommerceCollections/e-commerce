@@ -685,3 +685,80 @@ describe('dashboard, notifications and search', () => {
     expect(res.status).toBe(200);
   });
 });
+
+describe('my tickets (the shopper side)', () => {
+  const mine = (url = '') => `/api/users/me/tickets${url}`;
+
+  it('is for signed-in customers only', async () => {
+    expect((await request(app).get(mine())).status).toBe(401);
+    expect((await as(adminToken).get(mine())).status).toBe(403);
+  });
+
+  it('opens a ticket, shows the team reply and lets the shopper write back', async () => {
+    const u = await newCustomer('Mina Mine');
+    const me = as(tokenOf(u));
+    const made = await me.post(mine(), { topic: 'Product question', message: 'Does the lamp come with a bulb?' });
+    expect(made.status).toBe(201);
+    const ref = made.body.data.reference as string;
+    expect(ref).toMatch(/^T-\d+$/);
+    expect(made.body.data.messages).toHaveLength(1);
+    expect(made.body.data.status).toBe('open');
+
+    const list = await me.get(mine());
+    expect(list.body.data.map((t: { reference: string }) => t.reference)).toContain(ref);
+
+    // The team sees it in the CRM and answers.
+    const crmRow = (await as().get(crm(`/tickets?q=${encodeURIComponent(ref)}`))).body.data.content[0];
+    expect(crmRow.requester.email).toBe(u.email);
+    await as().post(crm(`/tickets/${crmRow.reference}/messages`), { body: 'Yes, a warm-white bulb is included.', mode: 'reply', after: 'pending' });
+    await as().post(crm(`/tickets/${crmRow.reference}/messages`), { body: 'Internal: check stock', mode: 'note' });
+
+    const seen = (await me.get(mine(`/${ref}`))).body.data;
+    expect(seen.status).toBe('pending');
+    expect(seen.statusLabel).toBe('Waiting for you');
+    expect(seen.messages.map((m: { from: string }) => m.from)).toEqual(['you', 'support']);
+    expect(JSON.stringify(seen)).not.toContain('Internal');
+    expect(JSON.stringify(seen)).not.toContain('Alex Admin');
+    expect((await me.get(mine('/waiting'))).body.data.waiting).toBe(1);
+
+    const back = await me.post(mine(`/${ref}/messages`), { body: 'Great, thanks!' });
+    expect(back.status).toBe(201);
+    expect(back.body.data.status).toBe('open');
+    expect(back.body.data.messages).toHaveLength(3);
+    const after = (await as().get(crm(`/tickets/${crmRow.reference}`))).body.data;
+    expect(after.status).toBe('open');
+    expect(after.messages.at(-1).kind).toBe('requester');
+    expect((await me.get(mine('/waiting'))).body.data.waiting).toBe(0);
+  });
+
+  it('reopens a solved ticket when the shopper replies', async () => {
+    const u = await newCustomer('Sol Ved');
+    const me = as(tokenOf(u));
+    const ref = (await me.post(mine(), { topic: 'Account', message: 'I cannot change my phone number.' })).body.data.reference;
+    const row = (await as().get(crm(`/tickets?q=${ref}`))).body.data.content[0];
+    await as().patch(crm(`/tickets/${row.reference}`), { status: 'solved', priority: row.priority, ownerId: admin.id });
+    expect((await me.get(mine(`/${ref}`))).body.data.status).toBe('solved');
+    const back = await me.post(mine(`/${ref}/messages`), { body: 'It is still not working.' });
+    expect(back.body.data.status).toBe('open');
+  });
+
+  it("never shows another shopper's tickets", async () => {
+    const a = await newCustomer('Ann Alpha');
+    const b = await newCustomer('Ben Beta');
+    const ref = (await as(tokenOf(a)).post(mine(), { topic: 'Account', message: 'Please update my email preferences.' })).body.data.reference;
+    const other = as(tokenOf(b));
+    expect((await other.get(mine())).body.data).toEqual([]);
+    expect((await other.get(mine(`/${ref}`))).status).toBe(404);
+    expect((await other.post(mine(`/${ref}/messages`), { body: 'Hello there' })).status).toBe(404);
+    expect((await other.get(mine('/TK-1'))).status).toBe(404);
+    expect((await other.get(mine('/nonsense'))).status).toBe(404);
+  });
+
+  it('checks the form', async () => {
+    const me = as(tokenOf(await newCustomer('Val Idate')));
+    expect((await me.post(mine(), { topic: 'Nope', message: 'A long enough message.' })).status).toBe(400);
+    expect((await me.post(mine(), { topic: 'Account', message: 'short' })).status).toBe(400);
+    const ref = (await me.post(mine(), { topic: 'Account', message: 'A long enough message.' })).body.data.reference;
+    expect((await me.post(mine(`/${ref}/messages`), { body: ' ' })).status).toBe(400);
+  });
+});

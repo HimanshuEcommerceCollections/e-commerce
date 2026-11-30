@@ -193,6 +193,7 @@ export function createContainer(
   const adminOrders = new AdminOrderService(prisma, gateway, orders, shipping, mailer, config);
   const adminReturns = new AdminReturnService(prisma, gateway, mailer, config);
   const sellerTickets = new SellerTicketService(prisma, mailer, config);
+  const support = new SupportService(prisma, mailer, config);
   const submissions = new SellerSubmissionService(prisma, catalogReader, catalogImport, catalogExport, imageChecks, mailer, config, audit);
 
   return {
@@ -203,7 +204,7 @@ export function createContainer(
     auth,
     addresses: new AddressService(prisma, config.address.maxPerUser),
     accounts: new AccountService(prisma, auth, sessions),
-    support: new SupportService(prisma, mailer, config),
+    support,
     analytics,
     categories: new CategoryService(prisma),
     products: new ProductService(prisma, imageUploads),
@@ -229,7 +230,7 @@ export function createContainer(
     adminReturns,
     sellerOrders: new SellerOrderService(prisma, adminOrders, adminReturns),
     sellerTickets,
-    crm: createCrm(prisma, config, mailer, sellerTickets),
+    crm: createCrm(prisma, config, mailer, sellerTickets, support),
     adminCustomers: new AdminCustomerService(prisma),
     adminInbox: new AdminInboxService(prisma),
     adminPromotions: new AdminPromotionService(prisma),
