@@ -47,6 +47,11 @@ export function gootenRoutes(c: Container): Router {
     const id = pathUuid(req.params.id);
     res.json(ok(await svc.updateLink(id, parseBody(GootenLinkUpdateSchema, req.body)), 'Saved'));
   });
+  /** Reads a SKU's print area from Gooten's producttemplates; staff review it, then save it with PATCH. */
+  r.post('/vendors/gooten/products/:id/print-spec', ...staff, async (req, res) => {
+    const id = pathUuid(req.params.id);
+    res.json(ok(await svc.loadPrintSpec(id, text((req.body as { vendorSku?: unknown } | undefined)?.vendorSku))));
+  });
 
   r.get('/vendors/gooten/orders', ...admin, async (_req, res) => {
     res.json(ok(await svc.listOrders()));

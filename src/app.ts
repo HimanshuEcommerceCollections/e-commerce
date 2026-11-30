@@ -39,6 +39,7 @@ import {
   storeRoutes,
 } from './routes';
 import { gootenRoutes } from './vendor/gooten/gooten.routes';
+import { personalizeRoutes } from './personalize/personalize.routes';
 import { integrationRoutes } from './integrations/integration.routes';
 import { adminSupplierRoutes, sellerDocumentRoutes, sellerOnboardingRoutes } from './supplier/supplier.routes';
 
@@ -85,6 +86,7 @@ export function createApp(c: Container): Express {
   app.use('/api/users/me/tickets', myTicketRoutes(c));
   app.use('/api/users/me', accountShoppingRoutes(c));
   app.use('/api/users/me', accountRoutes(c));
+  app.use('/api/personalize', personalizeRoutes(c));
   app.use('/api/cart', cartRoutes(c));
   app.use('/api/checkout', checkoutRoutes(c));
   // Public, so before the signed-in order routes.

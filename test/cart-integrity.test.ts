@@ -72,9 +72,24 @@ describe('cart integrity', () => {
       prisma.$executeRaw`INSERT INTO cart_items (id, created_at, updated_at, deleted, cart_id, product_id, quantity)
                          VALUES (${randomUUID()}::uuid, now(), now(), false, ${cartId}::uuid, ${product.id}::uuid, 1)`,
     ).rejects.toMatchObject(uniqueViolation);
+    // Print on demand: the design is part of a line's identity (no design = one line per product).
     expect(await partialIndex('uniq_cart_items_cart_product_live')).toMatch(
-      /UNIQUE INDEX .* \(cart_id, product_id\) WHERE \(deleted = false\)/,
+      /UNIQUE INDEX .* \(cart_id, product_id, COALESCE\(design_id, .*\)\) WHERE \(deleted = false\)/,
     );
+  });
+
+  it('the same product with two different designs is two live lines', async () => {
+    const user = await fixtures.newCustomer();
+    const product = await fixtures.newActiveProduct(10, '5.00');
+    await fixtures.addToCart(user.id, product.id, 1);
+    const cartId = (await liveCart(user.id))!.id;
+    const insert = (designId: string) =>
+      prisma.$executeRaw`INSERT INTO cart_items (id, created_at, updated_at, deleted, cart_id, product_id, quantity, design_id)
+                         VALUES (${randomUUID()}::uuid, now(), now(), false, ${cartId}::uuid, ${product.id}::uuid, 1, ${designId}::uuid)`;
+    const designA = randomUUID();
+    await insert(designA);
+    await insert(randomUUID());
+    await expect(insert(designA)).rejects.toMatchObject(uniqueViolation);
   });
 
   it('concurrent first requests end with a single live cart', async () => {

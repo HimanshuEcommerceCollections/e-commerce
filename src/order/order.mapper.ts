@@ -136,6 +136,8 @@ export function toOrderItemResponse(i: OrderItem, parentId: string | null = null
     color: i.color,
     size: i.size,
     imageUrl: i.imageUrl,
+    /** Print on demand: set when the shopper personalized this line (imageUrl is their preview). */
+    designId: i.designId,
     unitPrice: money(i.unitPrice),
     quantity: i.quantity,
     lineTotal: money(i.lineTotal),
@@ -363,6 +365,7 @@ function toSummaryItem(i: OrderItem) {
     color: i.color,
     size: i.size,
     imageUrl: i.imageUrl,
+    designId: i.designId,
     quantity: i.quantity,
   };
 }

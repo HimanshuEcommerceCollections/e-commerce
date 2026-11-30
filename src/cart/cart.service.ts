@@ -22,11 +22,22 @@ import {
   type CartLine,
   type CartPricingOptions,
 } from './cart-pricing';
+import { assertDesignFits, assertPlainAllowed, loadDesigns } from '../personalize/personalize.service';
+
+const optionalDesignId = z.preprocess(
+  (v) => (v === null || v === '' ? undefined : v),
+  z.string().uuid('must be a valid design id').optional(),
+);
 
 export const CartItemSchema = z.object({
   productId: requiredUuid(),
   quantity: integer({ required: true, positive: true, max: 999 }),
+  /** Print on demand: the shopper's design for this line (POST /api/personalize/designs). */
+  designId: optionalDesignId,
 });
+
+/** ?designId= on PUT/DELETE /api/cart/items/:productId picks the personalized line. */
+export const DesignIdQuerySchema = z.object({ designId: optionalDesignId });
 
 export const CartItemUpdateSchema = z.object({
   quantity: integer({ required: true, positive: true, max: 999 }),
@@ -72,7 +83,7 @@ export const PromoValidateSchema = z.object({
   email: optionalString({ max: 255 }),
 });
 
-export type CartLineInput = { productId: string; quantity: number };
+export type CartLineInput = { productId: string; quantity: number; designId?: string | null };
 
 /** Promo code, buyer and destination for pricing a cart or quote. */
 export interface CartPricingRequest {
@@ -104,10 +115,13 @@ export class CartService {
 
   async addItem(userId: string, input: z.output<typeof CartItemSchema>) {
     const product = await this.validateProduct(input.productId);
+    const designId = input.designId ?? null;
+    if (designId) await assertDesignFits(this.prisma, designId, product);
+    else await assertPlainAllowed(this.prisma, product);
     const cart = await this.getOrCreateCart(userId);
 
     const existing = await this.prisma.cartItem.findFirst({
-      where: { cartId: cart.id, productId: input.productId, deleted: false },
+      where: { cartId: cart.id, productId: input.productId, designId, deleted: false },
     });
     if (existing) {
       const newQty = existing.quantity + input.quantity;
@@ -115,15 +129,15 @@ export class CartService {
       await this.prisma.cartItem.update({ where: { id: existing.id }, data: { quantity: newQty } });
     } else {
       validateStock(product.stockQuantity, input.quantity);
-      await this.addNewLine(cart.id, input.productId, input.quantity);
+      await this.addNewLine(cart.id, input.productId, input.quantity, designId);
     }
     return this.buildResponse(cart);
   }
 
-  async updateItem(userId: string, productId: string, quantity: number) {
+  async updateItem(userId: string, productId: string, quantity: number, designId: string | null = null) {
     const product = await this.validateProduct(productId);
     const cart = await this.requireCart(userId, productId);
-    const item = await this.prisma.cartItem.findFirst({ where: { cartId: cart.id, productId, deleted: false } });
+    const item = await this.prisma.cartItem.findFirst({ where: { cartId: cart.id, productId, designId, deleted: false } });
     if (!item) throw new CartItemNotFoundError(productId);
 
     validateStock(product.stockQuantity, quantity);
@@ -131,9 +145,9 @@ export class CartService {
     return this.buildResponse(cart);
   }
 
-  async removeItem(userId: string, productId: string) {
+  async removeItem(userId: string, productId: string, designId: string | null = null) {
     const cart = await this.requireCart(userId, productId);
-    const item = await this.prisma.cartItem.findFirst({ where: { cartId: cart.id, productId, deleted: false } });
+    const item = await this.prisma.cartItem.findFirst({ where: { cartId: cart.id, productId, designId, deleted: false } });
     if (!item) throw new CartItemNotFoundError(productId);
     await this.prisma.cartItem.update({ where: { id: item.id }, data: { deleted: true } });
   }
@@ -177,12 +191,15 @@ export class CartService {
     const cart = await this.getOrCreateCart(userId);
     const lines = mergeLineInputs(items);
     const products = await loadCartProducts(this.prisma, lines.map((l) => l.productId));
+    const designs = await loadDesigns(this.prisma, lines.map((l) => l.designId));
     for (const line of lines) {
       const product = products.get(line.productId);
       if (!product || !isPurchasable(product)) continue;
+      const designId = line.designId ?? null;
+      if (designId && designs.get(designId)?.parentProductId !== product.parentId) continue;
       const cap = Math.min(product.stockQuantity, MAX_LINE_QUANTITY);
       const existing = await this.prisma.cartItem.findFirst({
-        where: { cartId: cart.id, productId: product.id, deleted: false },
+        where: { cartId: cart.id, productId: product.id, designId, deleted: false },
       });
       if (existing) {
         const quantity = Math.min(existing.quantity + line.quantity, cap);
@@ -191,7 +208,7 @@ export class CartService {
         }
       } else {
         try {
-          await this.addNewLine(cart.id, product.id, Math.min(line.quantity, cap));
+          await this.addNewLine(cart.id, product.id, Math.min(line.quantity, cap), designId);
         } catch (e) {
           // A concurrent add created the line first; keep theirs.
           if (!isIntegrityViolation(e)) throw e;
@@ -229,13 +246,20 @@ export class CartService {
     return this.resolveLines(db, items);
   }
 
-  /** Request lines → priced-cart lines; unknown and deleted products drop out. */
+  /**
+   * Request lines → priced-cart lines; unknown and deleted products drop out,
+   * and so do personalized lines whose design is unknown or for another product.
+   */
   async resolveLines(db: Db, items: CartLineInput[]): Promise<CartLine[]> {
     const lines = mergeLineInputs(items);
     const products = await loadCartProducts(db, lines.map((l) => l.productId));
-    return lines.flatMap((l) => {
+    const designs = await loadDesigns(db, lines.map((l) => l.designId));
+    return lines.flatMap((l): CartLine[] => {
       const product = products.get(l.productId);
-      return product ? [{ product, quantity: l.quantity }] : [];
+      if (!product) return [];
+      if (!l.designId) return [{ product, quantity: l.quantity, design: null }];
+      const design = designs.get(l.designId);
+      return design && design.parentProductId === product.parentId ? [{ product, quantity: l.quantity, design }] : [];
     });
   }
 
@@ -253,15 +277,15 @@ export class CartService {
    * brand-new product inserts; if two requests race that insert, the unique
    * index rejects the loser with a 409 and the client's retry merges normally.
    */
-  private async addNewLine(cartId: string, productId: string, quantity: number) {
+  private async addNewLine(cartId: string, productId: string, quantity: number, designId: string | null = null) {
     const removed = await this.prisma.cartItem.findFirst({
-      where: { cartId, productId, deleted: true },
+      where: { cartId, productId, designId, deleted: true },
       orderBy: { updatedAt: 'desc' },
     });
     if (removed) {
       await this.prisma.cartItem.update({ where: { id: removed.id }, data: { deleted: false, quantity } });
     } else {
-      await this.prisma.cartItem.create({ data: { cartId, productId, quantity } });
+      await this.prisma.cartItem.create({ data: { cartId, productId, quantity, designId } });
     }
   }
 
