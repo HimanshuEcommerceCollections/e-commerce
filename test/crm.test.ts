@@ -550,7 +550,8 @@ describe('supplier pipeline', () => {
     }
     await as(tokenOf(seller)).post('/api/seller/tickets', { topic: 'other', subject: 'Hello there', body: 'A question.' });
     const sellerCard = (await as().get(crm(`/suppliers?q=${encodeURIComponent(`Product Seller ${tag}`)}`))).body.data.content[0];
-    expect(sellerCard.liveProducts).toBe(2);
+    // One storefront listing (the parent), however many of its SKUs are on sale.
+    expect(sellerCard.liveProducts).toBe(1);
   });
 });
 

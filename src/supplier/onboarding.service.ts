@@ -12,6 +12,7 @@ import type { Config } from '../config';
 import { TX } from '../db';
 import type { EmailData, EmailName } from '../notify/email-render';
 import type { Mailer } from '../notify/mailer';
+import { liveProductCounts, liveProductTotal } from '../product/live-products';
 import type { AuditInput, AuditService } from '../audit/audit.service';
 import {
   ApplicationFormSchema,
@@ -398,7 +399,12 @@ export class SupplierOnboardingService {
       take: 1000,
     });
     const items = rows.map((a) => ({ a, view: viewOf(a, a.documents) }));
-    const counts = { todo: 0, docs: 0, active: 0, suspended: 0, closed: 0, all: items.length, expiring: 0 };
+    // Live storefront products: per seller on the page, and across every seller account (not only this page).
+    const [live, liveProducts] = await Promise.all([
+      liveProductCounts(this.prisma, rows.flatMap((a) => (a.userId ? [a.userId] : []))),
+      this.sellerAccountIds().then((ids) => liveProductTotal(this.prisma, ids)),
+    ]);
+    const counts = { todo: 0, docs: 0, active: 0, suspended: 0, closed: 0, all: items.length, expiring: 0, liveProducts };
     for (const { a, view } of items) {
       if (view !== 'draft') counts[view]++;
       if (a.stage === 'SUSPENDED') counts.suspended++;
@@ -417,11 +423,17 @@ export class SupplierOnboardingService {
     return {
       counts,
       expiring,
-      items: items.filter(({ view }) => !filter.view || filter.view === 'all' || view === filter.view).map(({ a, view }) => this.listRow(a, view)),
+      items: items.filter(({ view }) => !filter.view || filter.view === 'all' || view === filter.view).map(({ a, view }) => this.listRow(a, view, live)),
     };
   }
 
-  private listRow(a: AppWithDocs, view: SupplierView | 'draft') {
+  /** Every account that came in through a seller application. */
+  private async sellerAccountIds(): Promise<string[]> {
+    const rows = await this.prisma.sellerApplication.findMany({ where: { userId: { not: null } }, select: { userId: true } });
+    return rows.map((r) => r.userId!);
+  }
+
+  private listRow(a: AppWithDocs, view: SupplierView | 'draft', live: Map<string, number>) {
     const form = formOf(a);
     const insurance = a.documents.find((d) => d.type === 'INSURANCE');
     return {
@@ -441,6 +453,8 @@ export class SupplierOnboardingService {
       documentsRequired: DOCUMENT_TYPES.length,
       insuranceExpiresAt: dateOnly(insurance?.expiresAt ?? null),
       submittedAt: a.submittedAt ?? a.createdAt,
+      /** Products of this seller live on the storefront now (0 without an account). */
+      liveProducts: (a.userId && live.get(a.userId)) || 0,
     };
   }
 
@@ -448,9 +462,12 @@ export class SupplierOnboardingService {
     const a = await this.load(id);
     const form = formOf(a);
     const view = viewOf(a, a.documents);
-    const user = a.userId ? await this.prisma.user.findUnique({ where: { id: a.userId }, select: { role: true, email: true } }) : null;
+    const [user, live] = await Promise.all([
+      a.userId ? this.prisma.user.findUnique({ where: { id: a.userId }, select: { role: true, email: true } }) : null,
+      liveProductCounts(this.prisma, a.userId ? [a.userId] : []),
+    ]);
     return {
-      ...this.listRow(a, view),
+      ...this.listRow(a, view, live),
       createdAt: a.createdAt,
       updatedAt: a.updatedAt,
       stageChangedAt: a.stageChangedAt,

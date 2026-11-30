@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { DomainError } from '../common/errors';
 import { integer, oneOf, optionalString, requiredString } from '../common/validation';
 import type { Config } from '../config';
+import { liveProductCounts } from '../product/live-products';
 import {
   AUTO_STAGES,
   DAY,
@@ -362,15 +363,9 @@ export class CrmSupplierService {
 
   // ── Helpers ───────────────────────────────────────────────────────────────
 
-  /** Live products per merchant account: variants on sale. */
-  private async liveCounts(userIds: string[]): Promise<Map<string, number>> {
-    if (!userIds.length) return new Map();
-    const groups = await this.prisma.product.groupBy({
-      by: ['merchantId'],
-      where: { merchantId: { in: userIds }, status: 'ACTIVE', deleted: false },
-      _count: { _all: true },
-    });
-    return new Map(groups.map((g) => [g.merchantId, g._count._all]));
+  /** Live storefront products per merchant account (one per listing, as the storefront counts them). */
+  private liveCounts(userIds: string[]): Promise<Map<string, number>> {
+    return liveProductCounts(this.prisma, userIds);
   }
 
   private row(

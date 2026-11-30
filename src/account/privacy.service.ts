@@ -140,11 +140,41 @@ export class PrivacyService {
     if (!(await checkPassword(input.password, user.password))) {
       throw new ValidationError({ password: 'That password is incorrect.' });
     }
+    return this.closeAccount(user, new OpenOrdersBlockDeletionError());
+  }
+
+  /**
+   * Admin › Customers › Delete: closes a customer's account as if they had
+   * deleted it themselves (same rules, same email), then hides the row from
+   * the admin lists. Staff and seller accounts are refused: change their
+   * role to Customer first.
+   */
+  async deleteByAdmin(id: string, actingUserId: string) {
+    if (id === actingUserId) throw new DomainError(409, "You can't delete your own account");
+    const user = await this.prisma.user.findFirst({ where: { id, deleted: false } });
+    if (!user) throw new DomainError(404, `Customer ${id} was not found`);
+    if (user.role !== 'ROLE_CUSTOMER') {
+      throw new DomainError(409, "Only customer accounts can be deleted. Change this account's role to Customer first.");
+    }
+    // Closed by the customer already: nothing personal is left, just hide it.
+    const closed = user.deletionRequestedAt !== null && !user.enabled;
+    const email = closed
+      ? user.email
+      : (await this.closeAccount(user, new DomainError(409, "This customer has orders or returns in progress. You can delete the account once they're complete."))).email;
+    await this.prisma.user.update({ where: { id }, data: { deleted: true } });
+    return { id, email };
+  }
+
+  /**
+   * Closes the account (see deleteAccount for what goes). `openWork` is
+   * thrown while an order or return is still moving.
+   */
+  private async closeAccount(user: User, openWork: DomainError) {
     const [openOrders, openReturns] = await Promise.all([
       this.prisma.order.count({ where: { userId: user.id, deleted: false, status: { in: OPEN_ORDER_STATUSES } } }),
       this.prisma.orderReturn.count({ where: { order: { userId: user.id }, status: { in: OPEN_RETURN_STATUSES } } }),
     ]);
-    if (openOrders > 0 || openReturns > 0) throw new OpenOrdersBlockDeletionError();
+    if (openOrders > 0 || openReturns > 0) throw openWork;
 
     const oldEmail = user.email;
     const unusablePassword = await hashPassword(randomBytes(32).toString('hex'));
