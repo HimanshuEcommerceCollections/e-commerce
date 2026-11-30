@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { withUniqueReference } from '../common/reference';
 import { optionalString, requiredString } from '../common/validation';
 import type { Config } from '../config';
+import { firstName } from '../notify/email-render';
 import type { Mailer } from '../notify/mailer';
 import { normalizeOrderNumber } from '../order/order-number';
 import { usStateCode } from './us-states';
@@ -174,10 +175,13 @@ export class SupportService {
     await this.mailer.send({
       template: 'SUPPORT_TICKET',
       to: row.email,
-      subject: `${this.storeName}: we received your message (${row.ticketNumber})`,
-      body:
-        `Hi ${row.name}, thanks for getting in touch. Your ticket number is ${row.ticketNumber}; ` +
-        `we usually reply within one business day.\n\nYour message:\n${row.message}`,
+      email: '17-message-received',
+      data: {
+        first_name: firstName(row.name),
+        ticket: row.ticketNumber,
+        subject: row.orderNumber ? `${row.topic} (order ${row.orderNumber})` : row.topic,
+        message: row.message,
+      },
     });
     return { ticketNumber: row.ticketNumber };
   }
@@ -206,10 +210,8 @@ export class SupportService {
     await this.mailer.send({
       template: 'SELLER_APPLICATION',
       to: row.email,
-      subject: `${this.storeName}: application ${row.reference} received`,
-      body:
-        `Hi ${row.fullName}, thanks for applying to sell with ${this.storeName}. ` +
-        `Your reference is ${row.reference}. Our team will review your application and get back to you.`,
+      email: '21-application-received-short',
+      data: { first_name: firstName(row.fullName), ref: row.reference },
     });
     return { reference: row.reference };
   }

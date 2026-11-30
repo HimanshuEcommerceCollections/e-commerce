@@ -6,6 +6,7 @@ import { orderBy, skipTake, toPage, type Pageable } from '../common/pagination';
 import { flag, optionalString, requiredUuid } from '../common/validation';
 import type { Config } from '../config';
 import { TX, type Db } from '../db';
+import { firstName } from '../notify/email-render';
 import type { Mailer } from '../notify/mailer';
 import { primaryImageUrl } from '../product/product.mapper';
 import { logger } from '../common/logger';
@@ -305,18 +306,20 @@ export class ReviewService {
       return review;
     }, TX.default);
 
+    const productUrl = `${this.config.store.appBaseUrl}/product/${encodeURIComponent(row.product.urlSlug || row.product.id)}`;
     await this.mailer.send({
       template: 'REVIEW_UPDATE',
       to: row.user.email,
-      subject: to === 'PUBLISHED' ? 'Your review is live' : "We couldn't publish your review",
-      body: [
-        to === 'PUBLISHED'
-          ? `Thanks for reviewing ${row.parent.name}. Your review "${row.title}" is now live.`
-          : `Your review "${row.title}" of ${row.parent.name} doesn't meet our review guidelines, so it wasn't published.`,
-        ...(to === 'REJECTED' && note ? [note] : []),
-        '',
-        this.config.store.name,
-      ].join('\n'),
+      email: to === 'PUBLISHED' ? '16a-review-published' : '16b-review-rejected',
+      data: {
+        first_name: firstName(row.user.fullName),
+        product_name: row.parent.name,
+        review_title: row.title,
+        product_url: productUrl,
+        review_url: `${productUrl}#reviews`,
+        reason: note?.trim() || "It doesn't meet our review guidelines.",
+        guidelines_url: `${this.config.store.appBaseUrl}/help`,
+      },
       userId: row.userId,
     });
     log.info(`Review ${id} ${to.toLowerCase()} by ${actor}`);

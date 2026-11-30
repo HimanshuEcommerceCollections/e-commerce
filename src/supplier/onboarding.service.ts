@@ -10,6 +10,7 @@ import { withUniqueReference } from '../common/reference';
 import { ValidationError } from '../common/validation';
 import type { Config } from '../config';
 import { TX } from '../db';
+import type { EmailData, EmailName } from '../notify/email-render';
 import type { Mailer } from '../notify/mailer';
 import type { AuditInput, AuditService } from '../audit/audit.service';
 import {
@@ -265,15 +266,13 @@ export class SupplierOnboardingService {
     });
     const company = updated.companyName ?? updated.fullName;
     if (passed) {
-      await this.mail(updated, `application ${updated.reference} received`,
-        `Hi ${updated.fullName}, thanks for applying to sell with ${this.storeName}.\n\n` +
-          `Our catalog manager will review ${company} with our supplier scorecard and email you when there’s an update. ` +
-          `Your reference is ${updated.reference}.`);
+      await this.mail(updated, '22-application-received-full', { ref: updated.reference, company });
     } else {
-      await this.mail(updated, `we can’t approve application ${updated.reference}`,
-        `Hi ${updated.fullName}, based on your answers ${company} doesn’t meet our requirements right now:\n\n` +
-          checks.filter((c) => !c.passed).map((c) => `- ${c.reason}`).join('\n') +
-          `\n\nIf this isn’t right, sign in and change your answers: ${this.appBaseUrl}/sell/apply`);
+      await this.mail(updated, '23-application-not-eligible', {
+        ref: updated.reference,
+        unmet_requirements: checks.filter((c) => !c.passed).map((c) => c.reason),
+        requirements_url: `${this.appBaseUrl}/sell/apply`,
+      });
     }
     return (await this.getMine(user))!;
   }
@@ -566,11 +565,10 @@ export class SupplierOnboardingService {
       ...(a.scoredBy === null && { scoredBy: admin, scoredAt: new Date() }),
     }, 'pass');
     if (created) await this.auth.requestPasswordReset({ email: user.email });
-    await this.mail(a, 'your application passed. Upload your documents',
-      `Good news, ${a.fullName}: ${a.companyName ?? 'your application'} passed our review.\n\n` +
-        `One last step: upload your W-9, the signed seller agreement and your certificate of insurance, then we’ll activate your account.\n` +
-        `${this.appBaseUrl}/sell/apply` +
-        (created ? `\n\nWe’ve created an account for ${user.email}. Use the separate email we sent to choose your password.` : ''));
+    await this.mail(a, '24-application-passed', {
+      company: a.companyName ?? a.fullName,
+      upload_url: `${this.appBaseUrl}/sell/apply`,
+    });
     await this.trail(a, admin, 'supplier.passed', 'Scorecard passed, documents requested', { before: a.stage, after: 'DOCUMENTS', note: `Score ${total}${created ? '; account created' : ''}` });
     return this.get(id);
   }
@@ -586,9 +584,12 @@ export class SupplierOnboardingService {
       declinedAt: new Date(),
       handledBy: admin,
     }, 'decline');
-    await this.mail(a, `update on application ${a.reference}`,
-      `Hi ${a.fullName}, thank you for applying to sell with ${this.storeName}. We can’t approve ${a.companyName ?? 'your application'} right now.\n\n` +
-        `Reason: ${input.reason}`);
+    await this.mail(a, '25-application-rejected', {
+      ref: a.reference,
+      reason: input.reason,
+      staff_name: 'our seller team',
+      staff_team: '',
+    });
     await this.trail(a, admin, 'supplier.declined', 'Supplier declined', { before: a.stage, after: 'DECLINED', note: input.reason });
     return this.get(id);
   }
@@ -652,9 +653,12 @@ export class SupplierOnboardingService {
       where: { id: doc.id },
       data: { status: 'REJECTED', note: input.note, reviewedBy: admin, reviewedAt: new Date() },
     });
-    await this.mail(a, `please upload your ${documentLabel(doc.type)} again`,
-      `Hi ${a.fullName}, we couldn’t accept the ${documentLabel(doc.type)} you uploaded (${doc.fileName}).\n\n` +
-        `What to fix: ${input.note}\n\nUpload a new copy here: ${this.uploadLink(a)}`);
+    await this.mail(a, '26-document-reupload', {
+      document: documentLabel(doc.type),
+      file_name: doc.fileName,
+      fix_note: input.note,
+      upload_url: this.uploadLink(a),
+    });
     await this.trail(a, admin, 'document.rejected', `${documentLabel(doc.type)} sent back`, { doc, before: doc.status, after: 'REJECTED', note: input.note });
     return this.get(id);
   }
@@ -675,18 +679,20 @@ export class SupplierOnboardingService {
     if (!['DOCUMENTS', 'APPROVED', 'SUSPENDED'].includes(a.stage)) throw conflict('Documents haven’t been requested yet');
     const lines = DOCUMENT_TYPES.flatMap(({ type, label }) => {
       const d = a.documents.find((x) => x.type === type);
-      if (!d) return [`- ${label}: not uploaded yet`];
+      if (!d) return [`${label}: not uploaded yet`];
       const s = effectiveStatus(d);
-      if (s === 'REJECTED') return [`- ${label}: please upload it again${d.note ? ` (${d.note})` : ''}`];
-      if (s === 'EXPIRED') return [`- ${label}: expired, please upload a current one`];
-      if (d.expiresAt && daysUntil(d.expiresAt) <= EXPIRY_WARNING_DAYS) return [`- ${label}: expires ${dateOnly(d.expiresAt)}, please upload a new one`];
+      if (s === 'REJECTED') return [`${label}: please upload it again${d.note ? ` (${d.note})` : ''}`];
+      if (s === 'EXPIRED') return [`${label}: expired, please upload a current one`];
+      if (d.expiresAt && daysUntil(d.expiresAt) <= EXPIRY_WARNING_DAYS) return [`${label}: expires ${dateOnly(d.expiresAt)}, please upload a new one`];
       return [];
     });
-    await this.mail(a, 'documents we still need',
-      `Hi ${a.fullName},\n\n` +
-        (input.message?.trim() ? `${input.message.trim()}\n\n` : '') +
-        (lines.length ? `We still need:\n${lines.join('\n')}\n\n` : '') +
-        `Upload them here: ${this.uploadLink(a)}`);
+    await this.mail(a, '27-documents-still-needed', {
+      company: a.companyName ?? a.fullName,
+      missing_documents: lines,
+      staff_message: input.message?.trim() ?? '',
+      staff_name: 'our seller team',
+      upload_url: this.uploadLink(a),
+    });
     await this.prisma.sellerApplication.update({ where: { id: a.id }, data: { lastReminderAt: new Date() } });
     await this.trail(a, admin, 'supplier.reminded', 'Document reminder sent', { note: input.message?.trim() || null });
     return this.get(id);
@@ -734,11 +740,10 @@ export class SupplierOnboardingService {
     }, TX.default);
 
     if (created) await this.auth.requestPasswordReset({ email: user.email });
-    await this.mail(a, `${a.companyName ?? 'your business'} is approved`,
-      `Welcome to ${this.storeName}, ${a.fullName}! ${a.companyName ?? 'Your business'} is approved and product upload is unlocked.\n\n` +
-        `Sign in to the Seller Portal to add your first products: ${this.appBaseUrl}/merchant\n` +
-        `Every product is still reviewed by our catalog team before customers see it. Our resale certificate (Form E-595E) follows by email.` +
-        (created ? `\n\nWe’ve created your account for ${user.email}. Use the separate email we sent to choose your password.` : ''));
+    await this.mail(a, '28-seller-approved', {
+      company: a.companyName ?? 'Your business',
+      seller_portal_url: `${this.appBaseUrl}/merchant`,
+    });
     await this.trail(a, admin, 'supplier.approved', 'Supplier approved, seller access granted', { before: 'DOCUMENTS', after: 'APPROVED', note: created ? `Account created for ${user.email}` : null });
     return this.get(id);
   }
@@ -758,9 +763,7 @@ export class SupplierOnboardingService {
         await tx.user.updateMany({ where: { id: a.userId, role: 'ROLE_MERCHANT' }, data: { role: 'ROLE_CUSTOMER' } });
       }
     }, TX.default);
-    await this.mail(a, 'your seller account is suspended',
-      `Hi ${a.fullName}, we’ve suspended ${a.companyName ?? 'your seller account'} on ${this.storeName}.\n\n` +
-        `Reason: ${input.reason}\n\nYou can’t add or change products while suspended. Reply to this email to work with us on reinstatement.`);
+    await this.mail(a, '29-seller-suspended', { company: a.companyName ?? 'your seller account', reason: input.reason });
     await this.trail(a, admin, 'supplier.suspended', 'Supplier suspended, seller access revoked', { before: 'APPROVED', after: 'SUSPENDED', note: input.reason });
     return this.get(id);
   }
@@ -780,9 +783,10 @@ export class SupplierOnboardingService {
         await grantMerchant(tx, user);
       }
     }, TX.default);
-    await this.mail(a, 'your seller account is active again',
-      `Hi ${a.fullName}, ${a.companyName ?? 'your seller account'} is active again on ${this.storeName}. ` +
-        `You can sign in to the Seller Portal: ${this.appBaseUrl}/merchant`);
+    await this.mail(a, '30-seller-reactivated', {
+      company: a.companyName ?? 'Your seller account',
+      seller_portal_url: `${this.appBaseUrl}/merchant`,
+    });
     await this.trail(a, admin, 'supplier.reinstated', 'Supplier reinstated, seller access restored', { before: 'SUSPENDED', after: 'APPROVED' });
     return this.get(id);
   }
@@ -844,13 +848,13 @@ export class SupplierOnboardingService {
     });
   }
 
-  private async mail(a: SellerApplication, subject: string, body: string) {
+  private async mail(a: SellerApplication, email: EmailName, data: EmailData) {
     await this.mailer.send({
       template: 'SELLER_APPLICATION',
       to: a.email,
       userId: a.userId,
-      subject: `${this.storeName}: ${subject}`,
-      body,
+      email,
+      data,
     });
   }
 }

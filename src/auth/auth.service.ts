@@ -16,6 +16,8 @@ import { logger } from '../common/logger';
 import { flag, optionalString, requiredString } from '../common/validation';
 import type { Config } from '../config';
 import { TX } from '../db';
+import { describeDevice } from '../account/sessions.user-agent';
+import { firstName, moment } from '../notify/email-render';
 import type { Mailer } from '../notify/mailer';
 import { normalizeOrderNumber } from '../order/order-number';
 import { saveCheckoutAddress } from '../user/address.service';
@@ -270,11 +272,8 @@ export class AuthService {
       template: 'PASSWORD_RESET',
       to: user.email,
       userId: user.id,
-      subject: `${this.storeName}: reset your password`,
-      body:
-        `Someone asked to reset the password for your ${this.storeName} account.\n\n` +
-        `Choose a new password here (the link works once, for ${this.resetTtlMinutes} minutes):\n${link}\n\n` +
-        `If it wasn't you, ignore this email: your password stays the same.`,
+      email: '12-password-reset',
+      data: { first_name: firstName(user.fullName), reset_url: link, expires_minutes: this.resetTtlMinutes },
     });
   }
 
@@ -298,6 +297,7 @@ export class AuthService {
     if (!user.accountNonLocked) throw new AccountLockedError();
     // passwordChangedAt already refuses older tokens; this keeps the device list honest.
     await this.sessions.revokeOthers(user.id, null);
+    await this.passwordChangedNotice(user, client);
     return this.startSession(user, client);
   }
 
@@ -366,19 +366,52 @@ export class AuthService {
       if (isIntegrityViolation(e)) throw new EmailAlreadyRegisteredError(email);
       throw e;
     }
-    await this.welcome(user);
+    await this.welcome(user, order.orderNumber);
     return this.startSession(user, client);
   }
 
-  private welcome(user: User) {
+  /** `fromOrder`: the account was made from that guest order (design 06). */
+  private welcome(user: User, fromOrder?: string) {
     return this.mailer.send({
       template: 'ACCOUNT_CREATED',
       to: user.email,
       userId: user.id,
-      subject: `Welcome to ${this.storeName}`,
-      body:
-        `Hi ${user.fullName}, your ${this.storeName} account is ready.\n\n` +
-        `See your orders and saved addresses any time: ${this.appBaseUrl}/account`,
+      email: '11-welcome',
+      data: {
+        first_name: firstName(user.fullName),
+        account_url: `${this.appBaseUrl}/account`,
+        from_guest_checkout: Boolean(fromOrder),
+        order: fromOrder ?? '',
+      },
+    });
+  }
+
+  /** Security notice after an email change (P01), to the old and the new address. */
+  async emailChangedNotice(user: User, oldEmail: string) {
+    for (const to of [oldEmail, user.email]) {
+      await this.mailer.send({
+        template: 'EMAIL_CHANGED',
+        to,
+        userId: user.id,
+        email: 'P01-email-changed',
+        data: { first_name: firstName(user.fullName), new_email: user.email, changed_at: moment(new Date()) },
+      });
+    }
+  }
+
+  /** Security notice after any password change (P02). */
+  passwordChangedNotice(user: User, client: ClientInfo = {}) {
+    return this.mailer.send({
+      template: 'PASSWORD_CHANGED',
+      to: user.email,
+      userId: user.id,
+      email: 'P02-password-changed',
+      data: {
+        first_name: firstName(user.fullName),
+        changed_at: moment(new Date()),
+        device: client.userAgent ? describeDevice(client.userAgent).label : '',
+        reset_url: `${this.appBaseUrl}/login`,
+      },
     });
   }
 }

@@ -105,6 +105,9 @@ export const NOTIFICATION_TEMPLATES = [
   // Customer account shopping: "Email invoice", review moderation outcome.
   'ORDER_INVOICE',
   'REVIEW_UPDATE',
+  // Security notices on account changes.
+  'PASSWORD_CHANGED',
+  'EMAIL_CHANGED',
 ] as const;
 export type NotificationTemplate = (typeof NOTIFICATION_TEMPLATES)[number];
 

@@ -16,6 +16,7 @@ import { withUniqueReference } from '../common/reference';
 import { integer, optionalString, requiredString } from '../common/validation';
 import type { Config } from '../config';
 import { TX } from '../db';
+import type { EmailName } from '../notify/email-render';
 import type { Mailer } from '../notify/mailer';
 import type { ImageCheckService } from '../product/image-check';
 import {
@@ -171,6 +172,7 @@ type SubmissionRow = Prisma.ProductSubmissionGetPayload<{ include: typeof SUBMIS
  */
 export class SellerSubmissionService {
   private readonly storeName: string;
+  private readonly appBaseUrl: string;
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -184,6 +186,7 @@ export class SellerSubmissionService {
     private readonly audit?: AuditService,
   ) {
     this.storeName = config.store.name;
+    this.appBaseUrl = config.store.appBaseUrl;
   }
 
   // ── Seller: submit ────────────────────────────────────────────────────────
@@ -675,7 +678,7 @@ export class SellerSubmissionService {
       }
       return decided;
     }, TX.default);
-    await this.notify(row, `approved${s.kind === 'DELIST' ? ': the product is no longer on sale' : ' and live'}`, note);
+    await this.notify(row, s.kind === 'DELIST' ? '31d-submission-delisted' : '31a-submission-approved', note);
     await this.auditDecision(row, reviewer, 'submission.approved', 'decision', was, 'Review queue', note ?? null, extra);
     await this.audit?.record(
       priceChanges.map((c) => ({
@@ -701,7 +704,7 @@ export class SellerSubmissionService {
       reviewerId: reviewer.id,
       reviewNote: note,
     });
-    await this.notify(row, 'returned with changes requested', note);
+    await this.notify(row, '31b-submission-changes-requested', note);
     await this.auditDecision(row, reviewer, 'submission.changes_requested', 'decision', s.status, 'Review queue', note, extra);
     return this.get(reference);
   }
@@ -724,7 +727,7 @@ export class SellerSubmissionService {
       }
       return decided;
     }, TX.default);
-    await this.notify(row, 'rejected', reason);
+    await this.notify(row, '31c-submission-rejected', reason);
     await this.auditDecision(row, reviewer, 'submission.rejected', 'decision', s.status, 'Review queue', reason, extra);
     return this.get(reference);
   }
@@ -913,15 +916,19 @@ export class SellerSubmissionService {
   }
 
   /** The seller hears about every decision (log-only mailer for now). */
-  private async notify(s: SubmissionRow, outcome: string, note: string | null | undefined) {
+  private async notify(s: SubmissionRow, email: EmailName, note: string | null | undefined) {
     await this.mailer.send({
       template: 'SUBMISSION_UPDATE',
       to: s.merchant.email,
       userId: s.merchantId,
-      subject: `${this.storeName}: submission ${s.reference} ${outcome.split(':')[0]}`,
-      body:
-        `Hi ${s.merchant.fullName}, your submission ${s.reference} for ${s.parentProduct.name} (${s.parentProduct.code}) was ${outcome}.` +
-        (note ? `\n\nNote from the catalog team:\n${note}` : ''),
+      email,
+      data: {
+        ref: s.reference,
+        product_name: s.parentProduct.name,
+        sku: s.parentProduct.code,
+        product_url: `${this.appBaseUrl}/merchant/submissions/${encodeURIComponent(s.reference)}`,
+        note: note?.trim() ?? '',
+      },
     });
   }
 

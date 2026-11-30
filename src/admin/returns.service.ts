@@ -9,6 +9,8 @@ import { orderBy, skipTake, toPage, type Pageable } from '../common/pagination';
 import { decimal, flag, integer, oneOf, optionalString, requiredString, requiredUuid } from '../common/validation';
 import type { Config } from '../config';
 import { TX, type Db } from '../db';
+import { itemRows, orderFirstName, orderUrl, paymentLabel } from '../notify/email-data';
+import { money as formatMoney, type EmailData, type EmailName } from '../notify/email-render';
 import type { Mailer } from '../notify/mailer';
 import { recordOrderEvent } from '../order/order-events';
 import { estimatedRefund, RETURN_CARRIER, toReturnResponse } from '../order/order.mapper';
@@ -147,10 +149,16 @@ export class AdminReturnService {
     }, TX.default);
 
     const row = await findReturn(this.prisma, created.id);
-    await this.notify(row, 'RETURN_REQUESTED', `Return ${row.rmaNumber} for order ${row.order.orderNumber}`, [
-      `We've opened return ${row.rmaNumber} for your order ${row.order.orderNumber}.`,
-      'We will email you the next steps.',
-    ]);
+    await this.notify(row, 'RETURN_REQUESTED', '07-return-requested', {
+      items: itemRows(
+        row.items.flatMap((r) => {
+          const line = row.order.items.find((i) => i.id === r.orderItemId);
+          return line ? [{ ...line, quantity: r.quantity, lineTotal: undefined }] : [];
+        }),
+        row.order.currency,
+        this.config.store.appBaseUrl,
+      ),
+    });
     return toReturnResponse(row, row.order.items, this.config.pricing, row.order);
   }
 
@@ -189,10 +197,10 @@ export class AdminReturnService {
       });
       return row;
     }, TX.default);
-    await this.notify(ret, 'RETURN_UPDATE', `Return ${ret.rmaNumber} ${verb}`, [
-      `Your return ${ret.rmaNumber} for order ${ret.order.orderNumber} was ${verb}.`,
-      ...(note ? [note] : []),
-    ]);
+    await this.notify(ret, 'RETURN_UPDATE', to === 'APPROVED' ? '08a-return-approved' : '08b-return-rejected', {
+      staff_name: 'our returns team',
+      staff_note: note?.trim() ?? '',
+    });
     return this.toAdminReturn(ret);
   }
 
@@ -229,9 +237,7 @@ export class AdminReturnService {
       });
       return findReturn(tx, id);
     }, TX.default);
-    await this.notify(ret, 'RETURN_UPDATE', `We received your return ${ret.rmaNumber}`, [
-      `Your return ${ret.rmaNumber} for order ${ret.order.orderNumber} has arrived. Your refund is next.`,
-    ]);
+    await this.notify(ret, 'RETURN_UPDATE', '09-return-received', {});
     return this.toAdminReturn(ret);
   }
 
@@ -301,13 +307,12 @@ export class AdminReturnService {
     }, TX.checkout);
 
     const credit = row.refundTo === 'STORE_CREDIT';
-    await this.notify(row, 'REFUND_ISSUED', `Refund issued for return ${row.rmaNumber}`, [
-      credit
-        ? `We've added ${amount.toFixed(2)} ${row.order.currency} to your store credit for return ${row.rmaNumber} (order ${row.order.orderNumber}).`
-        : `We've refunded ${amount.toFixed(2)} ${row.order.currency} for return ${row.rmaNumber} (order ${row.order.orderNumber}).`,
-      fully ? 'Your order is now fully refunded.' : '',
-      credit ? "It's ready to use on your next order." : 'It can take 5–10 business days to appear on your statement.',
-    ]);
+    await this.notify(row, 'REFUND_ISSUED', '10-refund-issued', {
+      refund_amount: formatMoney(amount, row.order.currency),
+      to_card: !credit,
+      card_label: paymentLabel(row.order) || 'Your original payment method',
+      fully_refunded: fully,
+    });
     return this.toAdminReturn(row);
   }
 
@@ -377,14 +382,21 @@ export class AdminReturnService {
     };
   }
 
-  private async notify(r: ReturnRow, template: NotificationTemplate, subject: string, lines: string[]) {
+  /** A designed return email; the greeting, RMA and order link are filled here. */
+  private async notify(r: ReturnRow, template: NotificationTemplate, email: EmailName, data: EmailData) {
     const to = r.order.customerEmail ?? r.order.user?.email;
     if (!to) return;
     await this.mailer.send({
       template,
       to,
-      subject,
-      body: [...lines.filter(Boolean), '', this.config.store.name].join('\n'),
+      email,
+      data: {
+        first_name: orderFirstName(r.order, r.order.user?.fullName),
+        rma: r.rmaNumber,
+        order: r.order.orderNumber,
+        order_url: orderUrl(r.order, this.config.store.appBaseUrl),
+        ...data,
+      },
       orderId: r.orderId,
       userId: r.order.userId,
     });

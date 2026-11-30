@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { z } from 'zod';
+import { STORE_ADDRESS } from './notify/email-render';
 
 /**
  * Runtime configuration, read from environment variables (a local `.env` is
@@ -362,6 +363,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     mail: {
       provider: e.MAIL_PROVIDER,
       from: e.MAIL_FROM || (e.SMTP_USER ? `"${e.STORE_NAME}" <${e.SMTP_USER}>` : ''),
+      layout: {
+        storeName: e.STORE_NAME,
+        appBaseUrl: e.APP_BASE_URL.replace(/\/+$/, ''),
+        // The web app serves frontend/public/email/logo.png.
+        assetsUrl: `${e.APP_BASE_URL.replace(/\/+$/, '')}/email`,
+        storeAddress: STORE_ADDRESS,
+      },
       smtp: {
         host: e.SMTP_HOST,
         port: e.SMTP_PORT,

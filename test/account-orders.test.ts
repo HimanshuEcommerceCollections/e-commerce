@@ -84,7 +84,7 @@ describe('invoice email', () => {
     expect(res.status).toBe(202);
     expect(res.body.message).toBe('Invoice sent');
     const mail = await prisma.notification.findFirstOrThrow({ where: { orderId: order.id, template: 'ORDER_INVOICE' } });
-    expect(mail.body).toContain('Total: 20.00 USD');
+    expect(mail.body).toContain('Total: $20.00');
 
     const other = await shopper();
     expect((await other.post(`/api/orders/${order.id}/invoice/email`)).status).toBe(404);

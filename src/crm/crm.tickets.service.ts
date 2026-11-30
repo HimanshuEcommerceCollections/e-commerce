@@ -308,8 +308,9 @@ export class CrmTicketService {
     await this.mailer.send({
       template: 'SUPPORT_TICKET',
       to: t.requesterEmail,
-      subject: `Re: ${t.subject} (${ref})`,
-      body: [`${staff.name} replied to your request ${ref}:`, '', body, '', `Need more help? Reply to this email or visit ${this.config.store.appBaseUrl}/help.`, '', this.config.store.name].join('\n'),
+      // Suppliers get the seller frame (help link to the Seller Portal).
+      email: t.supplierId ? '18s-support-reply-seller' : '18-support-reply',
+      data: { subject: t.subject, ticket: ref, reply: body, staff_name: staff.name, staff_team: 'Customer support' },
     });
   }
 

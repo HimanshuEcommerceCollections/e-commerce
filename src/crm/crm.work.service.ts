@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { DomainError } from '../common/errors';
 import { integer, oneOf, optionalString, optionalUuid, requiredString, ValidationError } from '../common/validation';
 import type { Config } from '../config';
+import { textToHtml } from '../notify/email-render';
 import type { Mailer } from '../notify/mailer';
 import type { CrmCustomerService } from './crm.customers.service';
 import type { CrmSupplierService } from './crm.suppliers.service';
@@ -179,8 +180,16 @@ export class CrmWorkService {
       await this.mailer.send({
         template: 'SUPPORT_TICKET',
         to: who.email,
-        subject: title,
-        body: [text, '', `— ${staff.name}, ${this.config.store.name}`].join('\n'),
+        email: 'customerId' in subject ? '19-staff-email' : '19s-staff-email-seller',
+        data: {
+          subject: title,
+          preheader_text: text.replace(/\s+/g, ' ').slice(0, 120),
+          body_html: textToHtml(text),
+          body_text: text,
+          staff_name: staff.name,
+          staff_title: 'Customer support',
+          staff_team: '',
+        },
         userId: who.userId,
       });
       body = `Sent “${title}”: ${text}`;

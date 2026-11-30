@@ -126,6 +126,7 @@ export class AccountService {
       }
       throw e;
     }
+    if (emailChanged) await this.auth.emailChangedNotice(updated, user.email);
     return {
       profile: toUserProfile(updated),
       auth: emailChanged ? this.auth.issue(updated, { sessionId, rememberMe: true }) : null,
@@ -148,12 +149,14 @@ export class AccountService {
     const password = await hashPassword(input.newPassword);
     if (!input.signOutOtherDevices) {
       const updated = await this.prisma.user.update({ where: { id: user.id }, data: { password } });
+      await this.auth.passwordChangedNotice(updated, client);
       return sessionId ? this.auth.issue(updated, { sessionId, rememberMe: true }) : this.auth.startSession(updated, client);
     }
     const updated = await this.prisma.$transaction(async (tx) => {
       await this.sessions.revokeOthers(user.id, sessionId ?? null, tx);
       return tx.user.update({ where: { id: user.id }, data: { password, passwordChangedAt: new Date() } });
     }, TX.default);
+    await this.auth.passwordChangedNotice(updated, client);
     // A legacy token has no session to keep: this device gets a new one.
     return sessionId ? this.auth.issue(updated, { sessionId, rememberMe: true }) : this.auth.startSession(updated, client);
   }

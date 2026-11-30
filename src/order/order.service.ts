@@ -43,6 +43,7 @@ import { promoCodeField, resolvePromotion } from '../promo/promotion.service';
 import { checkUsAddress, isPoBox, normalizeState, saveCheckoutAddress, US_ZIP } from '../user/address.service';
 import { TaxDestinationSchema } from '../cart/cart.service';
 import {
+  invoiceMail,
   orderCancelledMail,
   orderPlacedMail,
   paymentReceivedMail,
@@ -778,33 +779,7 @@ export class OrderService implements PaymentEventHandler {
   /** "Email invoice": the order's invoice, sent to the order's email (a logged notification). */
   async emailInvoice(user: { id: string; email: string }, idOrNumber: string) {
     const order = await findOwned(this.prisma, user.id, idOrNumber);
-    const c = order.currency;
-    const lines = order.items.map(
-      (i) => `${i.quantity} × ${i.productName}${i.variantName ? ` (${i.variantName})` : ''} — ${i.lineTotal.toFixed(2)} ${c}`,
-    );
-    await this.mailer.send({
-      template: 'ORDER_INVOICE',
-      to: order.customerEmail ?? user.email,
-      subject: `Invoice for order ${order.orderNumber}`,
-      body: [
-        `Invoice for order ${order.orderNumber} (placed ${order.createdAt.toISOString().slice(0, 10)})`,
-        '',
-        ...lines,
-        '',
-        `Subtotal: ${order.subtotal.toFixed(2)} ${c}`,
-        ...(order.discountTotal.gt(0) ? [`Discount: -${order.discountTotal.toFixed(2)} ${c}`] : []),
-        `Shipping: ${order.shippingTotal.toFixed(2)} ${c}`,
-        `Tax: ${order.taxTotal.toFixed(2)} ${c}`,
-        `Total: ${order.grandTotal.toFixed(2)} ${c}`,
-        ...(order.refundedTotal.gt(0) ? [`Refunded: ${order.refundedTotal.toFixed(2)} ${c}`] : []),
-        '',
-        `Ship to: ${order.shipRecipientName}, ${order.shipAddressLine1}, ${order.shipCity}, ${order.shipState} ${order.shipPostalCode}`,
-        '',
-        this.mail.storeName,
-      ].join('\n'),
-      orderId: order.id,
-      userId: user.id,
-    });
+    await this.mailer.send(invoiceMail(order, this.mail, order.customerEmail ?? user.email, user.id));
   }
 
   /** By id or order number (EC-1234567, typed any way). */
@@ -912,7 +887,17 @@ export class OrderService implements PaymentEventHandler {
       return { order, ret };
     }, TX.default);
 
-    await this.mailer.send(returnRequestedMail(created.order, this.mail, created.ret.rmaNumber));
+    await this.mailer.send(
+      returnRequestedMail(
+        created.order,
+        this.mail,
+        created.ret.rmaNumber,
+        created.ret.items.flatMap((r) => {
+          const item = created.order.items.find((i) => i.id === r.orderItemId);
+          return item ? [{ item, quantity: r.quantity }] : [];
+        }),
+      ),
+    );
     return toReturnResponse(created.ret, created.order.items, this.view, created.order);
   }
 
