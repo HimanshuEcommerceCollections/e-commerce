@@ -148,6 +148,10 @@ export function adminOpsRoutes(c: Container): Router {
   r.get('/customers/:id', ...admin, async (req, res) => {
     res.json(ok(await c.adminCustomers.get(pathUuid(req.params.id))));
   });
+  // Closes the customer's account (anonymised, orders kept) and removes it from the lists.
+  r.delete('/customers/:id', ...admin, async (req, res) => {
+    res.json(ok(await c.privacy.deleteByAdmin(pathUuid(req.params.id), currentUser(req).id), 'Customer deleted'));
+  });
   r.patch('/users/:id/role', ...admin, async (req, res) => {
     const id = pathUuid(req.params.id);
     const { role } = parseBody(RoleUpdateSchema, req.body);

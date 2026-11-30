@@ -18,6 +18,7 @@ const as = (token: string) => ({
   get: (url: string) => request(app).get(url).set('Authorization', `Bearer ${token}`),
   post: (url: string, body: object = {}) => request(app).post(url).set('Authorization', `Bearer ${token}`).send(body),
   patch: (url: string, body: object) => request(app).patch(url).set('Authorization', `Bearer ${token}`).send(body),
+  delete: (url: string) => request(app).delete(url).set('Authorization', `Bearer ${token}`),
 });
 
 type OrderState = 'PENDING_PAYMENT' | 'PAID' | 'SHIPPED' | 'DELIVERED';
@@ -454,6 +455,37 @@ describe('customers and staff (FR-AD-06/08)', () => {
     expect((await as(admin).patch(`/api/admin/users/${user.id}/role`, { role: 'ROLE_GOD' })).status).toBe(400);
     const self = await as(admin).patch(`/api/admin/users/${adminUser.id}/role`, { role: 'ROLE_CUSTOMER' });
     expect(self.status).toBe(409);
+  });
+
+  it('deletes a customer: anonymised, orders kept, gone from the list', async () => {
+    const user = await fixtures.newCustomer();
+    const { order } = await newOrder([{ price: '10.00', qty: 1 }], { user, state: 'DELIVERED' });
+    const url = `/api/admin/customers/${user.id}`;
+
+    const res = await as(admin).delete(url);
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual({ id: user.id, email: user.email });
+    const after = await prisma.user.findUniqueOrThrow({ where: { id: user.id } });
+    expect(after).toMatchObject({ deleted: true, enabled: false, fullName: 'Deleted user', email: `deleted+${user.id}@invalid` });
+    expect((await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).userId).toBe(user.id);
+    expect(await prisma.notification.count({ where: { userId: user.id, template: 'ACCOUNT_DELETED' } })).toBe(1);
+    expect((await as(admin).get(url)).status).toBe(404);
+    expect((await as(admin).get(`/api/admin/customers?search=${encodeURIComponent(user.email)}`)).body.data.totalElements).toBe(0);
+    expect((await as(admin).delete(url)).status).toBe(404);
+  });
+
+  it('refuses to delete while an order is open, staff accounts, or yourself', async () => {
+    const busy = await fixtures.newCustomer();
+    await newOrder([{ price: '10.00', qty: 1 }], { user: busy, state: 'SHIPPED' });
+    const open = await as(admin).delete(`/api/admin/customers/${busy.id}`);
+    expect(open.status).toBe(409);
+    expect(open.body.message).toMatch(/orders or returns in progress/);
+    expect((await prisma.user.findUniqueOrThrow({ where: { id: busy.id } })).enabled).toBe(true);
+
+    const staff = await fixtures.newCustomer();
+    await prisma.user.update({ where: { id: staff.id }, data: { role: 'ROLE_CATALOG' } });
+    expect((await as(admin).delete(`/api/admin/customers/${staff.id}`)).status).toBe(409);
+    expect((await as(admin).delete(`/api/admin/customers/${adminUser.id}`)).status).toBe(409);
   });
 });
 
