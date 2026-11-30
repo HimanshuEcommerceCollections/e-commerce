@@ -130,7 +130,7 @@ describe('taxonomy', () => {
       'books-stationery', 'toys-kids', 'sports-fitness', 'lifestyle',
     ]);
     const clothing = seeded[0];
-    expect(clothing.subcategories.map((s: { slug: string }) => s.slug)).toEqual(['clothing-women', 'clothing-men']);
+    expect(clothing.subcategories.map((s: { slug: string }) => s.slug)).toEqual(['clothing-women', 'clothing-men', 'clothing-unisex']);
     expect(clothing.productCount).toBeGreaterThanOrEqual(1);
     const men = clothing.subcategories[1];
     expect(men.productTypes).toContainEqual({ name: productType, productCount: 1 });
