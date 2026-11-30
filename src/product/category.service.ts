@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { CategoryNotFoundError, SlugAlreadyExistsError } from '../common/errors';
 import { integer, optionalString, optionalUuid, requiredString, ValidationError } from '../common/validation';
 import type { Db } from '../db';
+import { LIVE_PARENT } from './live-products';
 import { toCategoryResponse } from './product.mapper';
 
 export const CategoryCreateSchema = z.object({
@@ -15,8 +16,6 @@ export const CategoryCreateSchema = z.object({
   code: optionalString({ max: 10, pattern: /^[A-Za-z0-9]*$/, patternMessage: 'may contain only letters and digits' }),
 });
 
-/** Parent products with at least one live SKU count as live. */
-const LIVE_PARENT = { deleted: false, variants: { some: { deleted: false, status: 'ACTIVE' } } };
 
 export class CategoryService {
   constructor(private readonly db: Db) {}

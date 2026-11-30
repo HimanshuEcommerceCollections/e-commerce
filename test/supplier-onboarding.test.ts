@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { Prisma } from '@prisma/client';
 import request from 'supertest';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { harness } from './support/harness';
@@ -188,6 +189,32 @@ describe('scorecard and decisions', () => {
       declineReason: 'Product data not ready for our catalog.',
     });
     expect((await adm.post(`/api/admin/supplier-applications/${id}/reopen`)).body.data.stage).toBe('SCREENED');
+  });
+
+  it('counts products live on the storefront per seller and across all sellers', async () => {
+    const { token, id, view } = await submitted();
+    const seller = await userOf(token);
+    const list = () => auth(admin).get(`/api/admin/supplier-applications?q=${view.reference}`);
+    const before = (await list()).body.data;
+    expect(before.items[0]).toMatchObject({ id, liveProducts: 0 });
+
+    // Live: a parent with an ACTIVE SKU (counted once). Not live: only a DRAFT SKU, or a deleted parent.
+    const parent = async (statuses: string[], deleted = false) => {
+      const p = await prisma.parentProduct.create({ data: { code: `P-${randomUUID()}`, name: 'Mug', merchantId: seller.id, deleted } });
+      for (const status of statuses) {
+        await prisma.product.create({
+          data: { name: 'Mug', sku: `SKU-${randomUUID()}`, price: new Prisma.Decimal('9.00'), stockQuantity: 1, status, parentId: p.id, merchantId: seller.id, version: 0n },
+        });
+      }
+    };
+    await parent(['ACTIVE', 'ACTIVE', 'DRAFT']);
+    await parent(['DRAFT']);
+    await parent(['ACTIVE'], true);
+
+    const after = (await list()).body.data;
+    expect(after.items[0].liveProducts).toBe(1);
+    expect(after.counts.liveProducts - before.counts.liveProducts).toBe(1);
+    expect((await auth(admin).get(`/api/admin/supplier-applications/${id}`)).body.data.liveProducts).toBe(1);
   });
 
   it('is admin only', async () => {
