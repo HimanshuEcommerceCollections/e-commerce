@@ -26,8 +26,10 @@ export function scalablePressRoutes(c: Container): Router {
     return { id: u.id, email: u.email };
   };
   const productId = (v: string | string[] | undefined) => {
-    const s = typeof v === 'string' ? v.trim() : '';
-    if (!/^[A-Za-z0-9._-]{1,120}$/.test(s)) throw new ValidationError({ productId: 'invalid Scalable Press product ID' });
+    const s = typeof v === 'string' ? decodeURIComponent(v).trim() : '';
+    if (!s || s.length > 200 || /[\\/]|\.\./.test(s)) {
+      throw new ValidationError({ productId: 'invalid Scalable Press product ID' });
+    }
     return s;
   };
   const text = (v: unknown) => (typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined);

@@ -159,6 +159,22 @@ function flattenItems(productId: string, p: ScalablePressProduct, matrix: Scalab
       });
     }
   }
+  if (!out.length && p.colors?.length) {
+    const fallbackCost = typeof p.properties?.startingAtPrice === 'number' ? Number((p.properties.startingAtPrice / 100).toFixed(2)) : null;
+    for (const c of p.colors) {
+      for (const size of c.sizes ?? []) {
+        out.push({
+          sku: `${c.name}::${size}`,
+          color: c.name,
+          size,
+          name: `${c.name} / ${size}`,
+          cost: fallbackCost,
+          quantity: 0,
+          imageUrl: byColor.get(c.name.toLowerCase()) ?? fallback,
+        });
+      }
+    }
+  }
   return out;
 }
 
@@ -236,7 +252,13 @@ export class ScalablePressService {
     const key = `${conn.apiKey}:${productId}`;
     const hit = this.productCache.get(key);
     if (hit && Date.now() - hit.at < CACHE_MS) return hit;
-    const [product, items] = await Promise.all([client.getProduct(productId), client.getProductItems(productId)]);
+    const [product, items] = await Promise.all([
+      client.getProduct(productId),
+      client.getProductItems(productId).catch((err) => {
+        if (err instanceof ScalablePressApiError) return {} as ScalablePressItemsMatrix;
+        throw err;
+      }),
+    ]);
     const entry = { at: Date.now(), product, items };
     this.productCache.set(key, entry);
     return entry;
