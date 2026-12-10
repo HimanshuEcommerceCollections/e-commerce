@@ -39,6 +39,7 @@ import {
   storeRoutes,
 } from './routes';
 import { gootenRoutes } from './vendor/gooten/gooten.routes';
+import { scalablePressRoutes } from './vendor/scalablepress/scalablepress.routes';
 import { personalizeRoutes } from './personalize/personalize.routes';
 import { integrationRoutes } from './integrations/integration.routes';
 import { adminSupplierRoutes, sellerDocumentRoutes, sellerOnboardingRoutes } from './supplier/supplier.routes';
@@ -113,6 +114,7 @@ export function createApp(c: Container): Express {
   app.use('/api/admin', adminAuditRoutes(c));
   app.use('/api/admin', integrationRoutes(c));
   app.use('/api/admin', gootenRoutes(c));
+  app.use('/api/admin', scalablePressRoutes(c));
   // Supplier documents first: per-route guards, other /api/seller paths fall through.
   app.use('/api/seller', sellerDocumentRoutes(c));
   app.use('/api/seller', sellerRoutes(c));

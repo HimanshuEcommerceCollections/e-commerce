@@ -67,6 +67,30 @@ export const PROVIDERS: Record<string, ProviderSpec> = {
     ],
     features: ['Browse and import catalog products', 'Send paid orders for fulfilment', 'Order status refresh'],
   },
+  SCALABLE_PRESS: {
+    id: 'SCALABLE_PRESS',
+    label: 'Scalable Press',
+    description: 'Print-on-demand: browse categories & products, import into the catalog, and quote/send orders.',
+    single: true,
+    catalog: true,
+    defaultBaseUrl: 'https://api.scalablepress.com',
+    baseUrlRequired: true,
+    secrets: [
+      { name: 'TEST_API_KEY', label: 'Test API key', required: true, help: 'Used when Test mode is on (test_...) and for connection tests.' },
+      { name: 'LIVE_API_KEY', label: 'Live API key', help: 'Used when Test mode is off (live_...); bills your Scalable Press account.' },
+    ],
+    freeformSecrets: false,
+    settings: [
+      {
+        key: 'testMode',
+        label: 'Test mode',
+        type: 'boolean',
+        default: true,
+        help: 'Uses the Test API key; orders are simulated and never printed, shipped or billed.',
+      },
+    ],
+    features: ['Browse categories and import catalog products', 'Quote & send paid orders for fulfilment', 'Order status refresh'],
+  },
   CUSTOM: {
     id: 'CUSTOM',
     label: 'Custom API',
