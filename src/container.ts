@@ -54,6 +54,7 @@ import { AddressService } from './user/address.service';
 import { IntegrationService } from './integrations/integration.service';
 import { SecretBox } from './integrations/secret-box';
 import { GootenService } from './vendor/gooten/gooten.service';
+import { ScalablePressService } from './vendor/scalablepress/scalablepress.service';
 import { PersonalizeService } from './personalize/personalize.service';
 import { SupplierOnboardingService } from './supplier/onboarding.service';
 import { SellerOrderService } from './seller/seller-orders.service';
@@ -145,6 +146,8 @@ export interface Container {
   integrations: IntegrationService;
   /** Gooten print-on-demand vendor: catalog import and order hand-off. */
   gooten: GootenService;
+  /** Scalable Press print-on-demand vendor: catalog import and order hand-off. */
+  scalablePress: ScalablePressService;
   /** Print-on-demand personalization: shoppers' artwork, previews and designs. */
   personalize: PersonalizeService;
   /** Supplier onboarding: applications, screening, scorecard, documents, approval and suspension. */
@@ -193,6 +196,7 @@ export function createContainer(
   const catalogAdmin = new CatalogAdminService(prisma, catalogImport, imageChecks, config.inventory.lowStockThreshold);
   const integrations = new IntegrationService(prisma, new SecretBox(config.integrations.encryptionKey), config.integrations.timeoutMs);
   const gooten = new GootenService(prisma, integrations, catalogAdmin, config.integrations.timeoutMs, config.order.currency);
+  const scalablePress = new ScalablePressService(prisma, integrations, catalogAdmin, config.integrations.timeoutMs, config.order.currency);
   const audit = new AuditService(prisma);
   const adminOrders = new AdminOrderService(prisma, gateway, orders, shipping, mailer, config);
   const adminReturns = new AdminReturnService(prisma, gateway, mailer, config);
@@ -260,6 +264,7 @@ export function createContainer(
     privacy: new PrivacyService(prisma, mailer, config, sessions, paymentMethods),
     integrations,
     gooten,
+    scalablePress,
     personalize: new PersonalizeService(prisma, imageUploads, gooten),
     supplierOnboarding: new SupplierOnboardingService(prisma, mailer, auth, config, audit),
   };

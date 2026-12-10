@@ -53,7 +53,7 @@ describe('API integrations', () => {
     expect((await as(catalog).get('/api/admin/integrations/providers')).status).toBe(403);
     expect((await as(catalog).get('/api/admin/integrations')).status).toBe(403);
     const res = await as(admin).get('/api/admin/integrations/providers');
-    expect(res.body.data.map((p: { id: string }) => p.id)).toEqual(['GOOTEN', 'CUSTOM']);
+    expect(res.body.data.map((p: { id: string }) => p.id)).toEqual(['GOOTEN', 'SCALABLE_PRESS', 'CUSTOM']);
   });
 
   let slug: string;
