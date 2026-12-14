@@ -17,6 +17,7 @@ import {
   type ScalablePressItemsMatrix,
   type ScalablePressProduct,
 } from './scalablepress.client';
+import { ScalablePressQuotedPriceSchema, ScalablePressUnitQuotes, type ScalablePressUnitQuoteSchema } from './scalablepress.unit-quote';
 
 export const VENDOR = 'SCALABLE_PRESS';
 export const SP_CATALOG_SHOW = ['all', 'imported', 'not-imported'] as const;
@@ -36,7 +37,7 @@ const SP_SHIP_FEATURE: Record<ShipMethod, string> = {
 
 export const ScalablePressImportSchema = z.object({
   subcategoryId: requiredUuid(),
-  /** Our price = Scalable Press cost × (1 + markup/100). */
+  /** Our price = quoted fulfillment cost × (1 + markup/100), unless staff sets it. */
   markupPercent: decimal({ positiveOrZero: true, max: 1000 }),
   status: oneOf(PRODUCT_STATUSES),
   /** Vendor SKUs (`color::size`) to import; all variants when absent (at most 100). */
@@ -44,6 +45,8 @@ export const ScalablePressImportSchema = z.object({
   name: optionalString({ max: 255 }),
   brand: optionalString({ max: 100 }),
   printFileUrl: optionalString({ max: 2048 }),
+  /** Older clients may still import with the blank-cost markup. */
+  quotedPrices: z.array(ScalablePressQuotedPriceSchema).min(1).max(100).optional(),
 });
 
 export const ScalablePressLinkUpdateSchema = z.object({
@@ -182,6 +185,7 @@ export class ScalablePressService {
   private categoriesCache = new Map<string, { at: number; categories: ScalablePressCategory[] }>();
   private categoryCache = new Map<string, { at: number; detail: ScalablePressCategoryDetail }>();
   private productCache = new Map<string, { at: number; product: ScalablePressProduct; items: ScalablePressItemsMatrix }>();
+  private readonly unitQuotes = new ScalablePressUnitQuotes(SP_SHIP_FEATURE.STANDARD);
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -393,6 +397,17 @@ export class ScalablePressService {
     };
   }
 
+  async quoteVariant(productId: string, input: z.output<typeof ScalablePressUnitQuoteSchema>) {
+    const [{ product, items }, { client, conn }] = await Promise.all([this.productAndItems(productId), this.connect()]);
+    if (product.properties?.dtg === false) {
+      throw new DomainError(409, 'This product does not support the front DTG quote used for import pricing');
+    }
+    const variant = flattenItems(productId, product, items).find((v) => v.sku === input.sku);
+    if (!variant) throw new ValidationError({ sku: 'unknown Scalable Press variant' });
+    const artwork = url(input.printFileUrl, 'printFileUrl');
+    return this.unitQuotes.preview(client, conn, productId, variant, artwork);
+  }
+
   async importProduct(productId: string, input: z.output<typeof ScalablePressImportSchema>, staff: Staff) {
     const existing = await this.prisma.vendorProductLink.findFirst({
       where: { vendor: VENDOR, vendorProductId: productId },
@@ -415,11 +430,20 @@ export class ScalablePressService {
 
     const markup = input.markupPercent ?? new Prisma.Decimal(50);
     const printFileUrl = url(input.printFileUrl, 'printFileUrl');
+    const quotedPrices = new Map(input.quotedPrices?.map((price) => [price.sku, price]));
+    if (input.quotedPrices) {
+      if (quotedPrices.size !== input.quotedPrices.length || quotedPrices.size !== chosen.length || chosen.some((v) => !quotedPrices.has(v.sku))) {
+        throw new ValidationError({ quotedPrices: 'provide one supplier quote for each selected variant' });
+      }
+      const { conn } = await this.connect();
+      for (const price of quotedPrices.values()) this.unitQuotes.verify(conn, productId, price, printFileUrl);
+    }
     const fallbackImages = productImages(p);
     const skuMap: Record<string, string> = {};
 
     const variants = chosen.map((v) => {
-      const cost = new Prisma.Decimal(v.cost ?? 0);
+      const quote = quotedPrices.get(v.sku);
+      const cost = new Prisma.Decimal(quote?.total ?? v.cost ?? 0);
       if (cost.lte(0)) throw new DomainError(409, `Scalable Press has no price for ${v.sku}`);
       const sku = ourSku(productId, v.color, v.size);
       if (skuMap[sku]) throw new DomainError(409, `Two Scalable Press variants map to ${sku}; import them separately`);
@@ -431,7 +455,7 @@ export class ScalablePressService {
         variantName: v.name.slice(0, 150),
         color: v.color.slice(0, 50),
         size: v.size.slice(0, 50),
-        price: round2(cost.mul(markup.div(100).add(1))),
+        price: round2(quote?.sellingPrice ?? cost.mul(markup.div(100).add(1))),
         mrp: undefined,
         taxRate: undefined,
         stockQuantity: POD_STOCK,

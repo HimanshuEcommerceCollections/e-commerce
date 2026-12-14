@@ -1,4 +1,5 @@
 import { DomainError } from '../../common/errors';
+import { quoteArtworkPng } from './quote-artwork';
 
 /**
  * Thin client for Scalable Press's v2 REST API (https://api.scalablepress.com).
@@ -50,6 +51,7 @@ export interface ScalablePressProduct {
   properties?: {
     brand?: string;
     style?: string;
+    dtg?: boolean;
     material?: string;
     startingAtPrice?: number;
     sla?: { days?: number };
@@ -119,7 +121,16 @@ export interface ScalablePressQuoteResponse {
   fees?: number;
   orderToken?: string | null;
   mode?: string;
-  issues?: Array<{ code?: string; path?: string; message?: unknown }>;
+  breakdown?: Array<{ blanks?: number; printing?: number }>;
+  issues?: ScalablePressQuoteIssue[];
+  orderIssues?: ScalablePressQuoteIssue[];
+  warnings?: string[];
+}
+
+interface ScalablePressQuoteIssue {
+  code?: string;
+  path?: string;
+  message?: unknown;
 }
 
 export interface ScalablePressOrderResponse {
@@ -186,7 +197,7 @@ export class ScalablePressClient {
       Accept: 'application/json',
       Authorization: this.authHeader(),
     };
-    if (body !== undefined) {
+    if (body !== undefined && !(body instanceof FormData)) {
       headers['Content-Type'] = 'application/json';
     }
 
@@ -195,7 +206,7 @@ export class ScalablePressClient {
       res = await fetch(url, {
         method,
         headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: body instanceof FormData ? body : body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(this.conn.timeoutMs),
       });
     } catch (err) {
@@ -239,6 +250,17 @@ export class ScalablePressClient {
 
   createDesign(body: ScalablePressDesignRequest) {
     return this.request<ScalablePressDesignResponse>('POST', '/v2/design', body);
+  }
+
+  createQuoteDesign() {
+    const form = new FormData();
+    form.set('name', 'Ecommerce Collections quote preview');
+    form.set('type', 'dtg');
+    form.set('sides[front][artwork]', new Blob([new Uint8Array(quoteArtworkPng())], { type: 'image/png' }), 'quote-preview.png');
+    form.set('sides[front][dimensions][width]', '4');
+    form.set('sides[front][position][horizontal]', 'C');
+    form.set('sides[front][position][offset][top]', '2');
+    return this.request<ScalablePressDesignResponse>('POST', '/v2/design', form);
   }
 
   createQuote(body: ScalablePressQuoteRequest) {

@@ -11,6 +11,7 @@ import {
   ScalablePressSubmitSchema,
   type SpCatalogShow,
 } from './scalablepress.service';
+import { ScalablePressUnitQuoteSchema } from './scalablepress.unit-quote';
 
 /**
  * Admin › Vendors › Scalable Press. Catalog staff browse Scalable Press's catalog
@@ -46,6 +47,10 @@ export function scalablePressRoutes(c: Container): Router {
   });
   r.get('/vendors/scalablepress/catalog/:productId', ...staff, async (req, res) => {
     res.json(ok(await svc.catalogProduct(productId(req.params.productId))));
+  });
+  r.post('/vendors/scalablepress/catalog/:productId/unit-quote', ...staff, async (req, res) => {
+    const input = parseBody(ScalablePressUnitQuoteSchema, req.body);
+    res.json(ok(await svc.quoteVariant(productId(req.params.productId), input)));
   });
   r.post('/vendors/scalablepress/catalog/:productId/import', ...staff, async (req, res) => {
     const id = productId(req.params.productId);
