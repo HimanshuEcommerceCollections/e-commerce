@@ -9,6 +9,7 @@ import { PROVIDERS } from '../../integrations/providers';
 import { recordOrderEvent } from '../../order/order-events';
 import { LIVE_PARENT, vendorProductCounts } from '../../product/live-products';
 import {
+  SCALABLE_PRESS_DTG_FRONT_LAYOUT,
   ScalablePressApiError,
   ScalablePressClient,
   type ScalablePressCategory,
@@ -686,8 +687,7 @@ export class ScalablePressService {
         sides: {
           front: {
             artwork: firstArt,
-            dimensions: { width: 10 },
-            position: { horizontal: 'C', offset: { top: 2 } },
+            ...SCALABLE_PRESS_DTG_FRONT_LAYOUT,
           },
         },
       });

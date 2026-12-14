@@ -24,13 +24,24 @@ beforeAll(async () => {
     if (init?.method === 'POST') supplierPosts.push(url.pathname);
     if (url.pathname === '/v2/design') {
       expect(init?.body).toBeInstanceOf(FormData);
-      expect((init!.body as FormData).get('type')).toBe('dtg');
+      const form = init!.body as FormData;
+      expect(form.get('type')).toBe('dtg');
+      expect(form.get('sides[front][dimensions][width]')).toBe('10');
+      const artwork = form.get('sides[front][artwork]');
+      expect(artwork).toBeInstanceOf(Blob);
+      const png = Buffer.from(await (artwork as Blob).arrayBuffer());
+      expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([3000, 3000]);
       return json({ designId: 'quote-reference-art', mode: 'test' });
     }
     if (url.pathname === '/v2/quote') {
       const body = JSON.parse(String(init?.body));
       expect(body.designId).toBe('quote-reference-art');
-      expect(body.address.zip).toBe('27607');
+      expect(body.address).toMatchObject({
+        name: 'Ecommerce Collections LLC',
+        address1: '3915 Beryl Rd',
+        address2: 'Ste 130',
+        zip: '27607',
+      });
       expect(body.features).toEqual({ shipping: 'US-STD' });
       expect(body.products).toHaveLength(1);
       unitLines.push(body.products[0]);

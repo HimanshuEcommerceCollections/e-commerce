@@ -10,13 +10,14 @@ function chunk(type: string, data: Buffer) {
 }
 
 /** A small opaque shape on a transparent, 300 dpi canvas for quote previews. */
-export function quoteArtworkPng() {
-  const size = 1200;
+export function quoteArtworkPng(widthInches: number) {
+  const size = Math.round(widthInches * 300);
+  const margin = Math.floor(size / 5);
   const stride = 1 + size * 4;
   const pixels = Buffer.alloc(size * stride);
-  for (let row = 240; row < 960; row++) {
-    const start = row * stride + 1 + 240 * 4;
-    pixels.fill(255, start, start + 720 * 4);
+  for (let row = margin; row < size - margin; row++) {
+    const start = row * stride + 1 + margin * 4;
+    pixels.fill(255, start, start + (size - 2 * margin) * 4);
   }
 
   const imageHeader = Buffer.alloc(13);

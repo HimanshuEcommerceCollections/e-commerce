@@ -72,6 +72,11 @@ export interface ScalablePressItem {
 /** GET /v2/products/:id/items -> { [color]: { [size]: ScalablePressItem } } */
 export type ScalablePressItemsMatrix = Record<string, Record<string, ScalablePressItem>>;
 
+export const SCALABLE_PRESS_DTG_FRONT_LAYOUT = {
+  dimensions: { width: 10 },
+  position: { horizontal: 'C', offset: { top: 2 } },
+};
+
 export interface ScalablePressDesignRequest {
   type: 'dtg' | 'screenprint' | 'sublimation' | 'case' | 'mug' | 'poster' | 'embroidery';
   sides: {
@@ -253,13 +258,14 @@ export class ScalablePressClient {
   }
 
   createQuoteDesign() {
+    const { dimensions, position } = SCALABLE_PRESS_DTG_FRONT_LAYOUT;
     const form = new FormData();
     form.set('name', 'Ecommerce Collections quote preview');
     form.set('type', 'dtg');
-    form.set('sides[front][artwork]', new Blob([new Uint8Array(quoteArtworkPng())], { type: 'image/png' }), 'quote-preview.png');
-    form.set('sides[front][dimensions][width]', '4');
-    form.set('sides[front][position][horizontal]', 'C');
-    form.set('sides[front][position][offset][top]', '2');
+    form.set('sides[front][artwork]', new Blob([new Uint8Array(quoteArtworkPng(dimensions.width))], { type: 'image/png' }), 'quote-preview.png');
+    form.set('sides[front][dimensions][width]', String(dimensions.width));
+    form.set('sides[front][position][horizontal]', position.horizontal);
+    form.set('sides[front][position][offset][top]', String(position.offset.top));
     return this.request<ScalablePressDesignResponse>('POST', '/v2/design', form);
   }
 

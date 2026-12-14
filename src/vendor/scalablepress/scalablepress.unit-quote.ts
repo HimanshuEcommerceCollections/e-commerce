@@ -2,14 +2,15 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { DomainError } from '../../common/errors';
 import { decimal, optionalString } from '../../common/validation';
-import type { ScalablePressClient, ScalablePressConnection } from './scalablepress.client';
+import { SCALABLE_PRESS_DTG_FRONT_LAYOUT, type ScalablePressClient, type ScalablePressConnection } from './scalablepress.client';
 
 const RECEIPT_TTL_MS = 15 * 60 * 1000;
 const DESIGN_TTL_MS = 60 * 60 * 1000;
 const MAX_PRICE = 9_999_999_999.99;
 
-const QUOTE_DESTINATION = {
-  name: 'EC WAREHOUSE',
+// Published company address from the store's Terms of Service, used as the estimate destination.
+const ESTIMATE_DESTINATION = {
+  name: 'Ecommerce Collections LLC',
   address1: '3915 Beryl Rd',
   address2: 'Ste 130',
   city: 'Raleigh',
@@ -57,7 +58,7 @@ export class ScalablePressUnitQuotes {
   }
 
   private proof(conn: ScalablePressConnection, productId: string, sku: string, artwork: string | undefined, total: number, expiresAt: number) {
-    return this.signature(conn, ['receipt', this.standardShippingCode, QUOTE_DESTINATION, productId, sku, artwork ?? null, total, expiresAt]);
+    return this.signature(conn, ['receipt', this.standardShippingCode, ESTIMATE_DESTINATION, SCALABLE_PRESS_DTG_FRONT_LAYOUT, productId, sku, artwork ?? null, total, expiresAt]);
   }
 
   private async design(client: ScalablePressClient, conn: ScalablePressConnection, artwork?: string) {
@@ -73,7 +74,7 @@ export class ScalablePressUnitQuotes {
     const pending = (artwork
       ? client.createDesign({
           type: 'dtg',
-          sides: { front: { artwork, dimensions: { width: 10 }, position: { horizontal: 'C', offset: { top: 2 } } } },
+          sides: { front: { artwork, ...SCALABLE_PRESS_DTG_FRONT_LAYOUT } },
         })
       : client.createQuoteDesign()).then((design) => {
       const mode = conn.testMode ? 'test' : 'live';
@@ -95,7 +96,7 @@ export class ScalablePressUnitQuotes {
       type: 'dtg',
       designId,
       products: [{ id: productId, color: variant.color, size: variant.size, quantity: 1 }],
-      address: QUOTE_DESTINATION,
+      address: ESTIMATE_DESTINATION,
       features: { shipping: this.standardShippingCode },
     });
     const totals = quoteTotals.safeParse(quote);
@@ -119,7 +120,7 @@ export class ScalablePressUnitQuotes {
       mode,
       blank: blank.success ? blank.data : null,
       printing: printing.success ? printing.data : null,
-      destination: { city: QUOTE_DESTINATION.city, state: QUOTE_DESTINATION.state, zip: QUOTE_DESTINATION.zip },
+      destination: { city: ESTIMATE_DESTINATION.city, state: ESTIMATE_DESTINATION.state, zip: ESTIMATE_DESTINATION.zip },
       referenceArtwork: !artwork,
       expiresAt,
       proof: this.proof(conn, productId, variant.sku, artwork, totals.data.total, expiresAt),
