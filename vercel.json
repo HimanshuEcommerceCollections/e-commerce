@@ -1,5 +1,10 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "git": {
+    "deploymentEnabled": {
+      "pranay/scalable-press-unit-quote": false
+    }
+  },
   "framework": null,
   "buildCommand": "npx prisma generate && npx prisma migrate deploy",
   "outputDirectory": "public",
