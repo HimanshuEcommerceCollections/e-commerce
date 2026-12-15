@@ -3,6 +3,9 @@ import request from 'supertest';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { harness } from './support/harness';
 import { ScalablePressClient } from '../src/vendor/scalablepress/scalablepress.client';
+import { ScalablePressImportSchema } from '../src/vendor/scalablepress/scalablepress.service';
+import { frontPrintSpec } from '../src/vendor/scalablepress/scalablepress.personalization';
+import { assertDesignMode } from '../src/personalize/design-mode';
 
 const { app, prisma, fixtures, container } = harness();
 const productId = `shirt-${randomUUID().slice(0, 8)}`;
@@ -187,6 +190,54 @@ it('streams checked matches without waiting on slower workers and stops scheduli
     release();
     availability.mockRestore();
   }
+});
+
+it('defaults Scalable personalization to OFF and only configures front DTG products', () => {
+  const base = { subcategoryId, markupPercent: 50, status: 'DRAFT' };
+  expect(ScalablePressImportSchema.parse(base).personalization).toBe('OFF');
+  expect(ScalablePressImportSchema.safeParse({ ...base, personalization: 'OTHER' }).success).toBe(false);
+  for (const mode of ['PHOTO', 'TEXT', 'BOTH'] as const) {
+    expect(ScalablePressImportSchema.parse({ ...base, personalization: mode }).personalization).toBe(mode);
+    expect(frontPrintSpec(productId, mode, true)).toMatchObject({ mode, width: 3000, height: 3000, spaceId: 'front' });
+    expect(() => frontPrintSpec(productId, mode, false)).toThrow();
+  }
+  expect(frontPrintSpec(productId, 'OFF', false)).toBeNull();
+});
+
+it('rejects missing or disallowed shopper design layers', () => {
+  const photo = { artworkWidth: 900, artworkHeight: 600 };
+  const text = { text: 'Hello' };
+  const both = { ...photo, ...text };
+  expect(() => assertDesignMode('PHOTO', photo)).not.toThrow();
+  expect(() => assertDesignMode('TEXT', text)).not.toThrow();
+  for (const layers of [photo, text, both]) expect(() => assertDesignMode('BOTH', layers)).not.toThrow();
+  expect(() => assertDesignMode('PHOTO', both)).toThrow();
+  expect(() => assertDesignMode('TEXT', both)).toThrow();
+  expect(() => assertDesignMode('PHOTO', text)).toThrow();
+  expect(() => assertDesignMode('TEXT', photo)).toThrow();
+  expect(() => assertDesignMode('BOTH', { text: '  ' })).toThrow();
+});
+
+it('updates Scalable personalization for an existing fixture and exposes the current mode to shoppers', async () => {
+  const product = await fixtures.newActiveProduct(1, '25');
+  const link = await prisma.vendorProductLink.create({ data: {
+    vendor: 'SCALABLE_PRESS', parentProductId: product.parentId, vendorProductId: 'editable-hoodie',
+    vendorName: 'Fixture hoodie', markupPercent: 50, importedBy: 'fixture@example.test',
+  } });
+  const path = `/api/admin/vendors/scalablepress/products/${link.id}`;
+  const patch = (body: object) => request(app).patch(path).set('Authorization', `Bearer ${admin}`).send(body);
+  const spec = async () => (await request(app).get(`/api/personalize/products/${product.parentId}`).expect(200)).body.data;
+  expect((await spec()).enabled).toBe(false);
+  for (const mode of ['PHOTO', 'TEXT', 'BOTH']) {
+    await patch({ personalization: mode }).expect(200);
+    expect(await spec()).toMatchObject({ enabled: true, mode, requiresDesign: true, vendor: 'SCALABLE_PRESS', printWidth: 3000 });
+  }
+  await patch({ printFileUrl: 'https://example.test/logo.png' }).expect(200);
+  expect(await spec()).toMatchObject({ enabled: true, mode: 'BOTH', requiresDesign: false });
+  await patch({ printFileUrl: '', personalization: 'TEXT' }).expect(200);
+  expect(await spec()).toMatchObject({ enabled: true, mode: 'TEXT', requiresDesign: true });
+  await patch({ personalization: 'OFF' }).expect(200);
+  expect((await spec()).enabled).toBe(false);
 });
 
 it('verifies shipping and saves full supplier cost with merchandise-only markup or an override', async () => {

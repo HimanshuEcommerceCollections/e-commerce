@@ -11,6 +11,8 @@ import { LIVE_PARENT, vendorProductCounts } from '../../product/live-products';
 import type { ImageUploadService } from '../../product/image-upload.service';
 import { productPhotos, storePhotos } from './scalablepress.photos';
 import { ourSku } from './scalablepress.sku';
+import { Personalization } from '../../personalize/design-mode';
+import { configuredMode, frontPrintSpec } from './scalablepress.personalization';
 import {
   SCALABLE_PRESS_DTG_FRONT_LAYOUT,
   ScalablePressApiError,
@@ -63,6 +65,7 @@ export const ScalablePressImportSchema = z.object({
   name: optionalString({ max: 255 }),
   brand: optionalString({ max: 100 }),
   printFileUrl: optionalString({ max: 2048 }),
+  personalization: Personalization.default('OFF'),
   /** Older clients may still import with the blank-cost markup. */
   quotedPrices: z.array(ScalablePressQuotedPriceSchema).min(1).max(100).optional(),
 });
@@ -70,6 +73,9 @@ export const ScalablePressImportSchema = z.object({
 export const ScalablePressLinkUpdateSchema = z.object({
   printFileUrl: optionalString({ max: 2048 }),
   customizable: z.boolean().optional(),
+  personalization: Personalization.optional(),
+}).refine((v) => v.customizable === undefined || v.personalization === undefined || v.customizable === (v.personalization !== 'OFF'), {
+  path: ['personalization'], message: 'Conflicting personalization settings',
 });
 
 export const ScalablePressSubmitSchema = z.object({
@@ -437,6 +443,8 @@ export class ScalablePressService {
       images: [...new Set(variants.flatMap((v) => photos(v.color)))],
       available: p.available ?? true,
       stockChecked: stock !== null,
+      frontDtg: p.properties?.dtg === true,
+      uploadsEnabled: this.imageUploads.enabled,
       importedParentId: link?.parentProductId ?? null,
       variants: variants.map((v) => ({
         sku: v.sku,
@@ -518,6 +526,7 @@ export class ScalablePressService {
     }
 
     const { product: p, items } = await this.productAndItems(productId);
+    const printSpec = frontPrintSpec(productId, input.personalization, p.properties?.dtg);
     const all = flattenItems(p, items);
     const wanted = input.skus ? new Set(input.skus) : null;
     const chosen = wanted ? all.filter((v) => wanted.has(v.sku)) : all;
@@ -595,6 +604,8 @@ export class ScalablePressService {
           parentProductId: created.id,
           skuMap,
           printFileUrl: printFileUrl ?? null,
+          customizable: !!printSpec,
+          printSpec: printSpec ?? Prisma.DbNull,
           markupPercent: markup,
           importedBy: staff.email,
         },
@@ -635,6 +646,8 @@ export class ScalablePressService {
         markupPercent: Number(l.markupPercent),
         printFileUrl: l.printFileUrl,
         customizable: l.customizable,
+        personalization: configuredMode(l),
+        uploadsEnabled: this.imageUploads.enabled,
         vendorSkus: [...new Set(Object.values(l.skuMap as Record<string, string>))],
         importedBy: l.importedBy,
         createdAt: l.createdAt,
@@ -645,14 +658,21 @@ export class ScalablePressService {
   async updateLink(id: string, input: z.output<typeof ScalablePressLinkUpdateSchema>) {
     const link = await this.prisma.vendorProductLink.findFirst({ where: { id, vendor: VENDOR } });
     if (!link) throw new ProductNotFoundError(id);
+    const current = configuredMode(link);
+    const mode = input.personalization ?? (input.customizable === false ? 'OFF'
+      : input.customizable && current === 'OFF' ? 'BOTH' : current);
+    const changesMode = mode !== current || (mode === 'OFF' && link.customizable);
+    const dtg = changesMode && mode !== 'OFF'
+      ? (await this.productAndItems(link.vendorProductId)).product.properties?.dtg : undefined;
     const updated = await this.prisma.vendorProductLink.update({
       where: { id },
       data: {
         printFileUrl: input.printFileUrl === undefined ? undefined : url(input.printFileUrl, 'printFileUrl') ?? null,
-        customizable: input.customizable ?? link.customizable,
+        customizable: changesMode ? mode !== 'OFF' : undefined,
+        printSpec: changesMode ? frontPrintSpec(link.vendorProductId, mode, dtg) ?? Prisma.DbNull : undefined,
       },
     });
-    return { id, printFileUrl: updated.printFileUrl, customizable: updated.customizable };
+    return { id, printFileUrl: updated.printFileUrl, customizable: updated.customizable, personalization: configuredMode(updated) };
   }
 
   private async vendorLines(orderId: string) {
