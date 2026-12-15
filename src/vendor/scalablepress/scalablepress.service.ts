@@ -12,7 +12,7 @@ import type { ImageUploadService } from '../../product/image-upload.service';
 import { productPhotos, storePhotos } from './scalablepress.photos';
 import { ourSku } from './scalablepress.sku';
 import { Personalization } from '../../personalize/design-mode';
-import { configuredMode, frontPrintSpec, singlePrintFile } from './scalablepress.personalization';
+import { configuredMode, frontPrintLayout, frontPrintSpec, singlePrintFile } from './scalablepress.personalization';
 import {
   SCALABLE_PRESS_DTG_FRONT_LAYOUT,
   ScalablePressApiError,
@@ -443,7 +443,7 @@ export class ScalablePressService {
       images: [...new Set(variants.flatMap((v) => photos(v.color)))],
       available: p.available ?? true,
       stockChecked: stock !== null,
-      frontDtg: p.properties?.dtg === true,
+      printLayout: p.properties?.dtg === true ? frontPrintLayout : null,
       uploadsEnabled: this.imageUploads.enabled,
       importedParentId: link?.parentProductId ?? null,
       variants: variants.map((v) => ({
@@ -647,6 +647,7 @@ export class ScalablePressService {
         printFileUrl: l.printFileUrl,
         customizable: l.customizable,
         personalization: configuredMode(l),
+        printLayout: frontPrintLayout,
         uploadsEnabled: this.imageUploads.enabled,
         vendorSkus: [...new Set(Object.values(l.skuMap as Record<string, string>))],
         importedBy: l.importedBy,
