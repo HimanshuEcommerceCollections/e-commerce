@@ -1,6 +1,7 @@
 import type { ParentProduct, Prisma, Product, ProductCategory, ProductImage } from '@prisma/client';
 import { bigint, money } from '../common/api-response';
 import { discountPercent } from '../order/pricing';
+import { displayPhotos } from '../vendor/scalablepress/scalablepress.photos';
 
 /** A product row with everything the responses render. */
 export const PRODUCT_INCLUDE = {
@@ -133,6 +134,7 @@ export function toParentResponse(p: ParentProduct & { subcategory?: ProductCateg
 }
 
 export function toVariantResponse(p: Product & { images: ProductImage[] }) {
+  const images = displayPhotos(p);
   return {
     id: p.id,
     sku: p.sku,
@@ -149,14 +151,15 @@ export function toVariantResponse(p: Product & { images: ProductImage[] }) {
     stockQuantity: p.stockQuantity,
     lowStockThreshold: p.lowStockThreshold,
     status: p.status,
-    primaryImageUrl: primaryImageUrl(p.images),
-    imageUrls: imageUrls(p.images),
+    primaryImageUrl: primaryImageUrl(images),
+    imageUrls: imageUrls(images),
     urlSlug: p.urlSlug,
   };
 }
 
 /** PLP row. `unitsSold` comes from paid order lines (see ProductService). */
 export function toSummaryResponse(p: ProductWithRelations, unitsSold = 0) {
+  const images = displayPhotos(p);
   const { department, subcategory } = taxonomyOf(p);
   return {
     id: p.id,
@@ -175,8 +178,8 @@ export function toSummaryResponse(p: ProductWithRelations, unitsSold = 0) {
     subcategoryName: subcategory?.name ?? null,
     subcategorySlug: subcategory?.slug ?? null,
     productType: p.parent.productType,
-    primaryImageUrl: primaryImageUrl(p.images),
-    imageUrls: imageUrls(p.images),
+    primaryImageUrl: primaryImageUrl(images),
+    imageUrls: imageUrls(images),
     parentId: p.parent.id,
     parentCode: p.parent.code,
     parentName: p.parent.name,
@@ -238,7 +241,7 @@ export function toDetailResponse(
     ratingAvg: ratingOf(p.parent.ratingAvg),
     ratingCount: p.parent.ratingCount,
     ratingDistribution: distribution ?? { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 },
-    images: p.images.map(toImageResponse),
+    images: displayPhotos(p).map(toImageResponse),
     merchantId: p.merchantId,
     createdAt: p.createdAt,
     updatedAt: p.updatedAt,

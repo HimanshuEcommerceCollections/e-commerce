@@ -1,4 +1,5 @@
 import { DomainError } from '../../common/errors';
+import { logger } from '../../common/logger';
 import { quoteArtworkPng } from './quote-artwork';
 
 /**
@@ -195,7 +196,7 @@ export class ScalablePressClient {
     return `Basic ${Buffer.from(`:${this.conn.apiKey}`).toString('base64')}`;
   }
 
-  private async request<T>(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown, timeoutMs = this.conn.timeoutMs): Promise<T> {
     const base = this.conn.apiBaseUrl.replace(/\/+$/, '');
     const url = `${base}${path.startsWith('/') ? path : `/${path}`}`;
     const headers: Record<string, string> = {
@@ -212,7 +213,7 @@ export class ScalablePressClient {
         method,
         headers,
         body: body instanceof FormData ? body : body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(this.conn.timeoutMs),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
       const timedOut = err instanceof Error && err.name === 'TimeoutError';
@@ -230,6 +231,7 @@ export class ScalablePressClient {
     }
 
     if (!res.ok) {
+      if (res.status === 429) logger('scalablepress').warn(`Supplier rate limit (429) on ${method} ${path.split('/')[2]}`);
       const status = res.status >= 400 && res.status < 500 ? 409 : 502;
       throw new ScalablePressApiError(status, formatScalablePressError(parsed, res.status, res.statusText), parsed);
     }
@@ -251,6 +253,11 @@ export class ScalablePressClient {
 
   getProductItems(productId: string) {
     return this.request<ScalablePressItemsMatrix>('GET', `/v2/products/${encodeURIComponent(productId)}/items`);
+  }
+
+  getProductAvailability(productId: string) {
+    const path = `/v2/products/${encodeURIComponent(productId)}/availability`;
+    return this.request<unknown>('GET', path, undefined, Math.min(this.conn.timeoutMs, 4000));
   }
 
   createDesign(body: ScalablePressDesignRequest) {

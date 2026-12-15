@@ -2,14 +2,22 @@ import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { harness } from './support/harness';
+import { ScalablePressClient } from '../src/vendor/scalablepress/scalablepress.client';
 
-const { app, prisma, fixtures } = harness();
+const { app, prisma, fixtures, container } = harness();
 const productId = `shirt-${randomUUID().slice(0, 8)}`;
 const catalogPath = '/api/admin/vendors/scalablepress/catalog';
 const redSku = 'red::sml';
 const blueSku = 'blue::sml';
 const unitLines: Array<{ id: string; color: string; size: string; quantity: number }> = [];
 const supplierPosts: string[] = [];
+const stockRequests: string[] = [];
+const categoryProducts = [
+  { id: productId, name: 'A stocked shirt' },
+  { id: 'unknown-stock-shirt', name: 'B unknown stock shirt' },
+  ...Array.from({ length: 48 }, (_, i) => ({ id: `out-of-stock-${i}`, name: `C out of stock shirt ${i}` })),
+  { id: 'next-stocked-shirt', name: 'D stocked shirt next batch' },
+];
 let admin: string;
 let subcategoryId: string;
 
@@ -22,6 +30,19 @@ beforeAll(async () => {
     const url = new URL(input instanceof Request ? input.url : input);
     if (url.hostname !== 'api.scalablepress.com') return originalFetch(input, init);
     if (init?.method === 'POST') supplierPosts.push(url.pathname);
+    if (url.pathname === '/v2/categories') return json([{ categoryId: 'short-sleeve-shirts', name: 'T-shirts' }, { categoryId: 'other', name: 'Other' }]);
+    if (url.pathname === '/v2/categories/other') return json({
+      products: Array.from({ length: 50 }, (_, i) => ({ id: `worker-${i}`, name: `Style ${i}` })),
+    });
+    if (url.pathname === '/v2/categories/short-sleeve-shirts') return json({ products: categoryProducts });
+    if (url.pathname.endsWith('/availability')) {
+      const id = url.pathname.split('/').at(-2)!;
+      stockRequests.push(id);
+      if (id === 'unknown-stock-shirt') return json({ message: 'Unavailable upstream' }, 503);
+      if (id === 'readiness-fallback') return json({ red: { sml: 12 }, blue: { sml: 8 } });
+      if (id === 'readiness-unsupported' || id === 'readiness-quote-failed') return json({ red: { sml: 12 } });
+      return json(id === productId || id === 'next-stocked-shirt' ? { Red: { SML: 12 } } : { red: { sml: 0 } });
+    }
     if (url.pathname === '/v2/design') {
       expect(init?.body).toBeInstanceOf(FormData);
       const form = init!.body as FormData;
@@ -46,6 +67,9 @@ beforeAll(async () => {
       expect(body.products).toHaveLength(1);
       unitLines.push(body.products[0]);
       const blue = body.products[0].color === 'blue';
+      if (body.products[0].id === 'readiness-quote-failed' || (body.products[0].id === 'readiness-fallback' && !blue)) {
+        return json({ message: 'Cannot quote this variant' }, 500);
+      }
       return json({
         mode: 'test',
         total: blue ? 17.41 : 16.41,
@@ -69,7 +93,7 @@ beforeAll(async () => {
         name: 'DTG shirt',
         type: 'Garment',
         available: true,
-        properties: { dtg: true },
+        properties: { dtg: !url.pathname.endsWith('/readiness-unsupported') },
         image: { url: 'https://cdn.scalable.test/shirt.png' },
       });
     }
@@ -88,6 +112,82 @@ beforeAll(async () => {
 });
 
 afterAll(() => vi.unstubAllGlobals());
+
+it('filters by confirmed supplier stock in batches and exposes stock per color and size', async () => {
+  const get = (path: string) => request(app).get(path).set('Authorization', `Bearer ${admin}`);
+  const normal = await get(catalogPath);
+  expect(normal.status).toBe(200);
+  expect(normal.body.data.products).toHaveLength(51);
+  expect(stockRequests).toHaveLength(0);
+
+  const first = await get(`${catalogPath}?stockOffset=0`);
+  expect(first.status).toBe(200);
+  expect(first.body.data.products).toEqual([expect.objectContaining({ id: productId, inStockVariants: 1 })]);
+  expect(first.body.data.stockScan).toEqual({ offset: 0, end: 50, candidates: 51, previousOffset: null, nextOffset: 50, unverified: 1 });
+  expect(stockRequests).toHaveLength(50);
+  const next = await get(`${catalogPath}?stockOffset=50`);
+  expect(next.status).toBe(200);
+  expect(next.body.data.products).toEqual([expect.objectContaining({ id: 'next-stocked-shirt', inStockVariants: 1 })]);
+  expect(next.body.data.stockScan).toMatchObject({ previousOffset: 0, nextOffset: null });
+  expect(stockRequests).toHaveLength(51);
+
+  const detail = await get(`${catalogPath}/${productId}`);
+  expect(detail.status).toBe(200);
+  expect(detail.body.data.stockChecked).toBe(true);
+  expect(detail.body.data.variants).toEqual([
+    expect.objectContaining({ sku: redSku, supplierStock: 12 }),
+    expect.objectContaining({ sku: blueSku, supplierStock: 0 }),
+  ]);
+  expect(stockRequests).toHaveLength(51);
+  const unknown = await get(`${catalogPath}/unknown-stock-shirt`);
+  expect(unknown.status).toBe(200);
+  expect(unknown.body.data.stockChecked).toBe(false);
+  expect(unknown.body.data.variants[0].supplierStock).toBeNull();
+  expect((await get(`${catalogPath}?stockOffset=-1`)).status).toBe(400);
+});
+
+it('streams checked products before the final envelope and retries failed checks', async () => {
+  const getPage = () => request(app).get(`${catalogPath}?stockOffset=0&stream=1`).set('Authorization', `Bearer ${admin}`).buffer(true).parse((res, done) => {
+    let raw = '';
+    res.setEncoding('utf8');
+    res.on('data', (chunk) => { raw += chunk; });
+    res.on('end', () => done(null, raw.trim().split('\n').map((line) => JSON.parse(line))));
+  });
+  const result = await getPage();
+  expect(result.status).toBe(200);
+  expect(result.headers['content-type']).toContain('application/x-ndjson');
+  const events = result.body as Array<{ progress?: { checked: number; product?: { id: string } }; data?: unknown }>;
+  expect(events.slice(0, -1).map((event) => event.progress?.checked)).toEqual(Array.from({ length: 50 }, (_, i) => i + 1));
+  expect(events.find((event) => event.progress?.product)?.progress?.product?.id).toBe(productId);
+  expect(events.at(-1)?.data).toMatchObject({ total: 1, stockScan: { nextOffset: 50, unverified: 1 } });
+  const before = stockRequests.length;
+  await getPage();
+  expect(stockRequests.slice(before)).toEqual(['unknown-stock-shirt']);
+});
+
+it('streams checked matches without waiting on slower workers and stops scheduling when disconnected', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const availability = vi.spyOn(ScalablePressClient.prototype, 'getProductAvailability').mockImplementation(async (id) => {
+    if (id !== 'worker-1') await gate;
+    return { red: { sml: 7 } };
+  });
+  const matches: string[] = [];
+  try {
+    await container.scalablePress.listCatalog(undefined, 'other', 'all', 0, {
+      stopped: () => matches.length > 0,
+      emit: ({ product }) => {
+        if (product) matches.push(product.id);
+        release();
+      },
+    });
+    expect(availability).toHaveBeenCalledTimes(10);
+    expect(matches).toEqual(['worker-1']);
+  } finally {
+    release();
+    availability.mockRestore();
+  }
+});
 
 it('verifies shipping and saves full supplier cost with merchandise-only markup or an override', async () => {
   const [red, blue] = await Promise.all([redSku, blueSku].map((sku) => post(`${catalogPath}/${productId}/unit-quote`, { sku })));
@@ -146,4 +246,29 @@ it('preserves the blank-cost import for existing clients that send no receipts',
   expect(saved.status).toBe(201);
   const row = await prisma.product.findFirstOrThrow({ where: { parentId: saved.body.data.parentId } });
   expect([Number(row.cost), Number(row.price), row.status]).toEqual([2.20, 3.30, 'DRAFT']);
+});
+
+it('verifies a stocked front DTG variant through a signed sample quote without importing or ordering', async () => {
+  const quoteRequestStart = unitLines.length;
+  const check = (id: string) => post(`${catalogPath}/${id}/import-readiness`, {}).expect(200);
+  const [ready, unsupported, unverified, noStock] = await Promise.all([
+    check('readiness-fallback'),
+    check('readiness-unsupported'),
+    check('readiness-quote-failed'),
+    check('out-of-stock-0'),
+  ]);
+
+  expect(ready.body.data).toMatchObject({
+    status: 'ready',
+    variant: { color: 'blue', size: 'sml' },
+    quote: { quantity: 1, sku: blueSku, referenceArtwork: true, pricingProof: expect.stringMatching(/^[a-f0-9]{64}$/) },
+  });
+  expect(ready.body.data.quote).not.toHaveProperty('orderToken');
+  expect(unsupported.body.data).toEqual({ status: 'unsupported' });
+  expect(unverified.body.data).toEqual({ status: 'unverified' });
+  expect(noStock.body.data).toEqual({ status: 'no-stock' });
+  expect((await check('readiness-fallback')).body.data).toEqual(ready.body.data);
+  expect(unitLines.slice(quoteRequestStart)).toHaveLength(3);
+  expect(unitLines.slice(quoteRequestStart).filter(({ id }) => id === 'readiness-fallback').map(({ color }) => color)).toEqual(['red', 'blue']);
+  expect(supplierPosts).not.toContain('/v2/order');
 });

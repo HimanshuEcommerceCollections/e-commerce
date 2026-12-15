@@ -1,4 +1,5 @@
 import { Prisma, type PodDesign, type Promotion } from '@prisma/client';
+import { displayPhotos } from '../vendor/scalablepress/scalablepress.photos';
 import { money } from '../common/api-response';
 import type { ShippingMethod } from '../common/enums';
 import type { Db } from '../db';
@@ -88,7 +89,7 @@ function toCartItem(line: CartLine, amounts: ReturnType<typeof lineAmounts> | nu
     size: product.size,
     urlSlug: product.urlSlug,
     // A personalized line shows the shopper's design.
-    primaryImageUrl: design ? design.vendorPreviewUrl ?? design.previewUrl : primaryImageUrl(product.images),
+    primaryImageUrl: design ? design.vendorPreviewUrl ?? design.previewUrl : primaryImageUrl(displayPhotos(product)),
     designId: design?.id ?? null,
     personalization: design ? { designId: design.id, previewUrl: design.previewUrl, vendorPreviewUrl: design.vendorPreviewUrl } : null,
     unitPrice: money(product.price),
