@@ -20,6 +20,7 @@ import { ImportRow, keyOf, COLUMNS, IMAGE_COLUMNS } from '../product/importer/co
 import type { CatalogImportService } from '../product/importer/import.service';
 import { SLUG } from '../product/importer/slugs';
 import { attributesOf, primaryImageUrl } from '../product/product.mapper';
+import { savedPrint } from '../vendor/scalablepress/print-method';
 import { configuredMode, frontPrintLayout } from '../vendor/scalablepress/scalablepress.personalization';
 
 export const ADMIN_PRODUCT_SORTS = ['updatedAt', 'createdAt', 'name', 'code'] as const;
@@ -209,7 +210,8 @@ export class CatalogAdminService {
       scalablePress: parent.vendorLink?.vendor === 'SCALABLE_PRESS' ? {
         personalization: configuredMode(parent.vendorLink),
         hasDefault: !!parent.vendorLink.printFileUrl,
-        printLayout: frontPrintLayout,
+        ...savedPrint(parent.vendorLink.printSpec),
+        printLayout: savedPrint(parent.vendorLink.printSpec).printMethod === 'dtg' ? frontPrintLayout : null,
         uploadsEnabled: this.uploadsEnabled,
       } : undefined,
       shortDescription: parent.shortDescription,

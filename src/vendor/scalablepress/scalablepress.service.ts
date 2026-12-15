@@ -12,9 +12,9 @@ import type { ImageUploadService } from '../../product/image-upload.service';
 import { productPhotos, storePhotos } from './scalablepress.photos';
 import { ourSku } from './scalablepress.sku';
 import { Personalization } from '../../personalize/design-mode';
+import { choosePrint, methodsFor, layoutFor, printFields, samePrint, savedPrint } from './print-method';
 import { configuredMode, frontPrintLayout, frontPrintSpec, singlePrintFile } from './scalablepress.personalization';
 import {
-  SCALABLE_PRESS_DTG_FRONT_LAYOUT,
   ScalablePressApiError,
   ScalablePressClient,
   type ScalablePressCategory,
@@ -46,16 +46,17 @@ type StockProgress = {
 
 const stockKey = (color: string, size: string) => `${color.trim().toLowerCase()}::${size.trim().toLowerCase()}`;
 
-export const SP_SHIP_METHODS = ['STANDARD', 'EXPEDITED', 'OVERNIGHT'] as const;
+export const SP_SHIP_METHODS = ['STANDARD', 'EXPEDITED', 'OVERNIGHT', 'SUPPLIER_DEFAULT'] as const;
 type ShipMethod = (typeof SP_SHIP_METHODS)[number];
 
-const SP_SHIP_FEATURE: Record<ShipMethod, string> = {
+const SP_SHIP_FEATURE: Record<Exclude<ShipMethod, 'SUPPLIER_DEFAULT'>, string> = {
   STANDARD: 'US-STD',
   EXPEDITED: 'US-EXP',
   OVERNIGHT: 'US-OVN',
 };
 
 export const ScalablePressImportSchema = z.object({
+  ...printFields,
   subcategoryId: requiredUuid(),
   /** Apply markup to the quoted total less verified supplier shipping, unless staff sets a price. */
   markupPercent: decimal({ positiveOrZero: true, max: 1000 }),
@@ -443,6 +444,7 @@ export class ScalablePressService {
       images: [...new Set(variants.flatMap((v) => photos(v.color)))],
       available: p.available ?? true,
       stockChecked: stock !== null,
+      printMethods: methodsFor(p),
       printLayout: p.properties?.dtg === true ? frontPrintLayout : null,
       uploadsEnabled: this.imageUploads.enabled,
       importedParentId: link?.parentProductId ?? null,
@@ -462,13 +464,11 @@ export class ScalablePressService {
 
   async quoteVariant(productId: string, input: z.output<typeof ScalablePressUnitQuoteSchema>) {
     const [{ product, items }, { client, conn }] = await Promise.all([this.productAndItems(productId), this.connect()]);
-    if (product.properties?.dtg === false) {
-      throw new DomainError(409, 'This product does not support the front DTG quote used for import pricing');
-    }
+    const choice = choosePrint(product, input);
     const variant = flattenItems(product, items).find((v) => v.sku === input.sku);
     if (!variant) throw new ValidationError({ sku: 'unknown Scalable Press variant' });
     const artwork = url(input.printFileUrl, 'printFileUrl');
-    return this.unitQuotes.preview(client, conn, productId, variant, artwork);
+    return this.unitQuotes.preview(client, conn, productId, variant, artwork, choice);
   }
 
   async catalogImportReadiness(productId: string) {
@@ -493,21 +493,26 @@ export class ScalablePressService {
   private async checkReadiness(productId: string, conn: ScalablePressConnection, client: ScalablePressClient, stock: SupplierStock) {
     try {
       const { product, items } = await this.productAndItems(productId, { conn, client });
-      if (product.properties?.dtg === false) return { status: 'unsupported' } as const;
+      const methods = methodsFor(product);
+      if (!methods.length) return { status: 'unsupported' } as const;
 
+      const photos = productPhotos(product);
       const stockedVariants = flattenItems(product, items)
         .map((variant) => ({ variant, quantity: stock.get(stockKey(variant.color, variant.size)) ?? 0 }))
-        .filter(({ quantity }) => quantity > 0)
+        .filter(({ quantity, variant }) => quantity > 0 && photos(variant.color).length > 0)
         .sort((a, b) => b.quantity - a.quantity);
-      if (!stockedVariants.length) return { status: 'no-stock' } as const;
+      if (!stockedVariants.length) return { status: 'unverified' } as const;
 
       // Verify a stocked variant using the same signed sample quote as the import drawer.
-      for (const { variant } of stockedVariants.slice(0, READINESS_QUOTE_ATTEMPTS)) {
-        try {
-          const quote = await this.unitQuotes.preview(client, conn, productId, variant);
-          return { status: 'ready', variant: { color: variant.color, size: variant.size }, quote } as const;
-        } catch (err) {
-          if (!(err instanceof DomainError)) throw err;
+      for (const printMethod of methods) {
+        const choice = choosePrint(product, { printMethod });
+        for (const { variant } of stockedVariants.slice(0, READINESS_QUOTE_ATTEMPTS)) {
+          try {
+            const quote = await this.unitQuotes.preview(client, conn, productId, variant, undefined, choice);
+            return { status: 'ready', variant: { color: variant.color, size: variant.size }, quote } as const;
+          } catch (err) {
+            if (!(err instanceof DomainError) && !(err instanceof ScalablePressApiError)) throw err;
+          }
         }
       }
     } catch (err) {
@@ -526,7 +531,15 @@ export class ScalablePressService {
     }
 
     const { product: p, items } = await this.productAndItems(productId);
-    const printSpec = frontPrintSpec(productId, input.personalization, p.properties?.dtg);
+    const choice = choosePrint(p, input);
+    const fixed = choice.printMethod !== 'dtg';
+    if (fixed && input.personalization !== 'OFF') {
+      throw new ValidationError({ personalization: 'Screen print and poster require fixed artwork' });
+    }
+    if (fixed && (!input.quotedPrices || input.quotedPrices.some(price => price.shipping === undefined))) {
+      throw new ValidationError({ quotedPrices: 'Refresh prices for this print method before import' });
+    }
+    const printSpec = fixed ? choice : frontPrintSpec(productId, input.personalization, p.properties?.dtg);
     const all = flattenItems(p, items);
     const wanted = input.skus ? new Set(input.skus) : null;
     const chosen = wanted ? all.filter((v) => wanted.has(v.sku)) : all;
@@ -539,13 +552,23 @@ export class ScalablePressService {
 
     const markup = input.markupPercent ?? new Prisma.Decimal(50);
     const printFileUrl = url(input.printFileUrl, 'printFileUrl');
+    if (fixed && input.status === 'ACTIVE' && !printFileUrl) {
+      throw new ValidationError({ printFileUrl: 'Add production artwork before making this product active' });
+    }
+    if (fixed) {
+      const { conn, client } = await this.connect();
+      const stock = await this.supplierStock(productId, conn, client);
+      if (!stock || chosen.some(v => (stock.get(stockKey(v.color, v.size)) ?? 0) <= 0)) {
+        throw new DomainError(409, 'Refresh supplier stock before importing these variants');
+      }
+    }
     const quotedPrices = new Map(input.quotedPrices?.map((price) => [price.sku, price]));
     if (input.quotedPrices) {
       if (quotedPrices.size !== input.quotedPrices.length || quotedPrices.size !== chosen.length || chosen.some((v) => !quotedPrices.has(v.sku))) {
         throw new ValidationError({ quotedPrices: 'provide one supplier quote for each selected variant' });
       }
       const { conn } = await this.connect();
-      for (const price of quotedPrices.values()) this.unitQuotes.verify(conn, productId, price, printFileUrl);
+      for (const price of quotedPrices.values()) this.unitQuotes.verify(conn, productId, price, printFileUrl, choice);
     }
     const photos = productPhotos(p);
     const skuMap: Record<string, string> = {};
@@ -604,7 +627,7 @@ export class ScalablePressService {
           parentProductId: created.id,
           skuMap,
           printFileUrl: printFileUrl ?? null,
-          customizable: !!printSpec,
+          customizable: !fixed && !!printSpec,
           printSpec: printSpec ?? Prisma.DbNull,
           markupPercent: markup,
           importedBy: staff.email,
@@ -647,7 +670,8 @@ export class ScalablePressService {
         printFileUrl: l.printFileUrl,
         customizable: l.customizable,
         personalization: configuredMode(l),
-        printLayout: frontPrintLayout,
+        ...savedPrint(l.printSpec),
+        printLayout: savedPrint(l.printSpec).printMethod === 'dtg' ? frontPrintLayout : null,
         uploadsEnabled: this.imageUploads.enabled,
         vendorSkus: [...new Set(Object.values(l.skuMap as Record<string, string>))],
         importedBy: l.importedBy,
@@ -663,6 +687,9 @@ export class ScalablePressService {
     const current = configuredMode(link);
     const mode = input.personalization ?? (input.customizable === false ? 'OFF'
       : input.customizable && current === 'OFF' ? 'BOTH' : current);
+    if (savedPrint(link.printSpec).printMethod !== 'dtg' && mode !== 'OFF') {
+      throw new ValidationError({ personalization: 'Customer designs are available for front DTG only' });
+    }
     const changesMode = mode !== current || (mode === 'OFF' && link.customizable);
     const dtg = changesMode && mode !== 'OFF'
       ? (await this.productAndItems(link.vendorProductId)).product.properties?.dtg : undefined;
@@ -707,6 +734,7 @@ export class ScalablePressService {
         const design = i.designId ? designs.get(i.designId) : undefined;
         return {
           item: i,
+          ...savedPrint(link?.printSpec),
           productName: p.parent.name,
           vendorProductId: link?.vendorProductId ?? '',
           color: mappedColor || p.color || '',
@@ -784,6 +812,7 @@ export class ScalablePressService {
       throw new DomainError(409, `Add a print file on the Scalable Press products page first: ${noArt.join(', ')}`);
     }
 
+    const choice = samePrint(lines);
     const artwork = singlePrintFile(lines);
     const address = {
       name: order.shipRecipientName,
@@ -799,6 +828,7 @@ export class ScalablePressService {
     const requestSnapshot: Record<string, unknown> = {
       address,
       shipMethod,
+      ...choice,
       lines: lines.map((l) => ({
         productId: l.vendorProductId,
         color: l.color,
@@ -810,17 +840,13 @@ export class ScalablePressService {
 
     try {
       const design = await client.createDesign({
-        type: 'dtg',
-        sides: {
-          front: {
-            artwork,
-            ...SCALABLE_PRESS_DTG_FRONT_LAYOUT,
-          },
-        },
+        type: choice.printMethod,
+        sides: { front: { artwork, ...layoutFor(choice) } },
       });
-
+      const mode = conn.testMode ? 'test' : 'live';
+      if (!design.designId || design.mode !== mode) throw new DomainError(409, 'Check the supplier design and mode');
       const quote = await client.createQuote({
-        type: 'dtg',
+        type: choice.printMethod,
         designId: design.designId,
         products: lines.map((l) => ({
           id: l.vendorProductId,
@@ -829,11 +855,11 @@ export class ScalablePressService {
           quantity: l.quantity,
         })),
         address,
-        features: { shipping: SP_SHIP_FEATURE[shipMethod] },
+        features: shipMethod === 'SUPPLIER_DEFAULT' ? undefined : { shipping: SP_SHIP_FEATURE[shipMethod] },
       });
 
-      if (!quote.orderToken) {
-        throw new ScalablePressApiError(409, 'Scalable Press quote did not return an orderToken; check address and product availability', quote);
+      if (!quote.orderToken || quote.mode !== mode || quote.issues?.length || quote.orderIssues?.length) {
+        throw new ScalablePressApiError(409, 'Scalable Press could not confirm the design, shipping or order token', quote);
       }
 
       const res = await client.placeOrder(quote.orderToken);

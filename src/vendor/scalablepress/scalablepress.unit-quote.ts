@@ -1,3 +1,4 @@
+import { layoutFor, printFields, type PrintChoice } from './print-method';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { DomainError } from '../../common/errors';
@@ -30,6 +31,7 @@ const quoteTotals = z.object({
 }).refine(({ shipping, total }) => shipping < total, { path: ['shipping'] });
 
 export const ScalablePressUnitQuoteSchema = z.object({
+  ...printFields,
   sku: skuSchema,
   printFileUrl: optionalString({ max: 2048 }),
 });
@@ -58,16 +60,17 @@ export class ScalablePressUnitQuotes {
       .digest('hex');
   }
 
-  private proof(conn: ScalablePressConnection, productId: string, quote: Pick<QuotedPrice, 'sku' | 'total' | 'shipping' | 'expiresAt'>, artwork?: string) {
+  private proof(conn: ScalablePressConnection, productId: string, quote: Pick<QuotedPrice, 'sku' | 'total' | 'shipping' | 'expiresAt'>, artwork?: string, choice: PrintChoice = { printMethod: 'dtg' }) {
     const { sku, total, shipping, expiresAt } = quote;
-    const fields = ['receipt', this.standardShippingCode, ESTIMATE_DESTINATION, SCALABLE_PRESS_DTG_FRONT_LAYOUT, productId, sku, artwork ?? null, total, expiresAt];
+    const fields: unknown[] = ['receipt', this.standardShippingCode, ESTIMATE_DESTINATION, SCALABLE_PRESS_DTG_FRONT_LAYOUT, productId, sku, artwork ?? null, total, expiresAt];
     // Previously issued receipts signed only the total.
     if (shipping !== undefined) fields.push(shipping);
+    if (choice.printMethod !== 'dtg') fields.push(choice.printMethod, layoutFor(choice));
     return this.signature(conn, fields);
   }
 
-  private async design(client: ScalablePressClient, conn: ScalablePressConnection, artwork?: string) {
-    const key = this.signature(conn, ['design', artwork ?? null]);
+  private async design(client: ScalablePressClient, conn: ScalablePressConnection, artwork?: string, choice: PrintChoice = { printMethod: 'dtg' }) {
+    const key = this.signature(conn, ['design', choice.printMethod, layoutFor(choice), artwork ?? null]);
     const current = this.designs.get(key);
     if (current && current.expiresAt > Date.now()) return current.pending;
     this.designs.delete(key);
@@ -78,10 +81,10 @@ export class ScalablePressUnitQuotes {
 
     const pending = (artwork
       ? client.createDesign({
-          type: 'dtg',
-          sides: { front: { artwork, ...SCALABLE_PRESS_DTG_FRONT_LAYOUT } },
+          type: choice.printMethod,
+          sides: { front: { artwork, ...layoutFor(choice) } },
         })
-      : client.createQuoteDesign()).then((design) => {
+      : client.createQuoteDesign(choice)).then((design) => {
       const mode = conn.testMode ? 'test' : 'live';
       if (!design.designId || design.mode !== mode) throw new DomainError(502, 'Scalable Press did not return a design in the selected mode');
       return design.designId;
@@ -95,15 +98,22 @@ export class ScalablePressUnitQuotes {
     }
   }
 
-  async preview(client: ScalablePressClient, conn: ScalablePressConnection, productId: string, variant: Variant, artwork?: string) {
-    const designId = await this.design(client, conn, artwork);
-    const quote = await client.createQuote({
-      type: 'dtg',
-      designId,
+  async preview(client: ScalablePressClient, conn: ScalablePressConnection, productId: string, variant: Variant, artwork?: string, choice: PrintChoice = { printMethod: 'dtg' }) {
+    const designId = await this.design(client, conn, artwork, choice);
+    const request = {
+      type: choice.printMethod, designId,
       products: [{ id: productId, color: variant.color, size: variant.size, quantity: 1 }],
       address: ESTIMATE_DESTINATION,
-      features: { shipping: this.standardShippingCode },
-    });
+    };
+    let quote = await client.createQuote({ ...request, features: { shipping: this.standardShippingCode } });
+    let supplierDefault = false;
+    // Only retry shipping failures. Never obscure artwork or stock errors.
+    const issues = [...(quote.issues ?? []), ...(quote.orderIssues ?? [])];
+    if (choice.printMethod === 'screenprint' && quote.mode === (conn.testMode ? 'test' : 'live')
+      && issues.length && issues.every(i => typeof i.message === 'string' && /could not get shipping quote/i.test(i.message))) {
+      quote = await client.createQuote(request);
+      supplierDefault = true;
+    }
     const totals = quoteTotals.safeParse(quote);
     const mode = conn.testMode ? 'test' : 'live';
     if (quote.mode !== mode) throw new DomainError(502, 'Scalable Press returned a quote in the wrong mode');
@@ -112,7 +122,7 @@ export class ScalablePressUnitQuotes {
       const message = typeof issue.message === 'string' ? issue.message : 'Check supplier availability and artwork';
       throw new DomainError(409, `Scalable Press could not quote this variant: ${message}`);
     }
-    if (!totals.success) throw new DomainError(502, 'Scalable Press did not return the full shipping quote');
+    if (!totals.success || (choice.printMethod !== 'dtg' && totals.data.shipping <= 0)) throw new DomainError(502, 'Scalable Press did not return the full shipping quote');
 
     const breakdown = quote.breakdown?.[0];
     const blank = quoteMoney.safeParse(breakdown?.blanks);
@@ -121,6 +131,8 @@ export class ScalablePressUnitQuotes {
     const receipt = { sku: variant.sku, total: totals.data.total, expiresAt };
     return {
       ...totals.data,
+      ...choice,
+      supplierDefault,
       sku: variant.sku,
       quantity: 1,
       mode,
@@ -129,13 +141,13 @@ export class ScalablePressUnitQuotes {
       destination: { city: ESTIMATE_DESTINATION.city, state: ESTIMATE_DESTINATION.state, zip: ESTIMATE_DESTINATION.zip },
       referenceArtwork: !artwork,
       expiresAt,
-      proof: this.proof(conn, productId, receipt, artwork),
-      pricingProof: this.proof(conn, productId, { ...receipt, shipping: totals.data.shipping }, artwork),
+      proof: this.proof(conn, productId, receipt, artwork, choice),
+      pricingProof: this.proof(conn, productId, { ...receipt, shipping: totals.data.shipping }, artwork, choice),
     };
   }
 
-  verify(conn: ScalablePressConnection, productId: string, price: QuotedPrice, artwork?: string) {
-    const expected = this.proof(conn, productId, price, artwork);
+  verify(conn: ScalablePressConnection, productId: string, price: QuotedPrice, artwork?: string, choice: PrintChoice = { printMethod: 'dtg' }) {
+    const expected = this.proof(conn, productId, price, artwork, choice);
     if (price.expiresAt <= Date.now() || !timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(price.proof, 'hex'))) {
       throw new DomainError(409, 'The Scalable Press quote changed or expired. Refresh the quote before importing.');
     }
