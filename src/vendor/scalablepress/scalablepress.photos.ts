@@ -1,10 +1,11 @@
 import type { ImageUploadService } from '../../product/image-upload.service';
 import type { ScalablePressProduct } from './scalablepress.client';
 import index from './photos.json';
+import garments from './garment-photos.json';
 import { ourSku } from './scalablepress.sku';
 
-type PhotoSet = { brand: string; style: string; colors: Record<string, string> };
-const photos = new Map<string, PhotoSet>(Object.entries(index));
+type PhotoSet = { code?: string; brand: string; style: string; colors: Record<string, string> };
+const photos = new Map<string, PhotoSet>(Object.entries({ ...garments, ...index }));
 const indexedUrls = new Set([...photos.values()].flatMap((p) => Object.values(p.colors)));
 const key = (name: string) => name.trim().toLowerCase();
 
@@ -32,7 +33,8 @@ export function displayPhotos<T extends { url: string; isPrimary: boolean }>(
 /** Same exact-color gallery for admin preview and catalog creation. Never borrow another color's photo. */
 export function productPhotos(product: ScalablePressProduct) {
   const match = photos.get(product.productId);
-  const fallback = match && match.brand === product.properties?.brand && match.style === product.properties?.style
+  const fallback = match && (!match.code || match.code === product.properties?.alternateStyles?.SANMAR)
+    && match.brand === product.properties?.brand && match.style === product.properties?.style
     ? new Map(Object.entries(match.colors)) : new Map<string, string>();
   const galleries = new Map<string, string[]>();
   for (const color of product.colors ?? []) {

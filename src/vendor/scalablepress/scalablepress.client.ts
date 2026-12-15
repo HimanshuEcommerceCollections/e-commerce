@@ -53,6 +53,7 @@ export interface ScalablePressProduct {
   properties?: {
     brand?: string;
     style?: string;
+    alternateStyles?: { SANMAR?: string };
     dtg?: boolean;
     screenprint?: boolean;
     poster?: boolean;

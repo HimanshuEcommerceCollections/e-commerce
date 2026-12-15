@@ -3,6 +3,15 @@ import { expect, it, vi } from 'vitest';
 import { imageUrls, primaryImageUrl } from '../src/product/product.mapper';
 import { displayPhotos, productPhotos, storePhotos } from '../src/vendor/scalablepress/scalablepress.photos';
 
+it('requires the supplier brand, style, SanMar code and exact variant color for the expanded index', () => {
+  const properties = { brand: 'Port Authority', style: 'A500', alternateStyles: { SANMAR: 'A500' } };
+  const apron = { productId: 'port-authority-port-authority-â-full-length-apron-with-pockets', name: 'Apron', properties };
+  expect(productPhotos(apron)('black')[0]).toContain('A500_black_model_front');
+  expect(productPhotos(apron)('coal black')).toEqual([]);
+  expect(productPhotos({ ...apron, properties: { ...properties, alternateStyles: { SANMAR: 'A510' } } })('black')).toEqual([]);
+  expect(productPhotos({ ...apron, properties: { ...properties, brand: 'Other' } })('black')).toEqual([]);
+});
+
 const canvas = {
   productId: 'canvas-usa-short-sleeve-t-shirt',
   name: 'Canvas USA Short Sleeve T-Shirt',
