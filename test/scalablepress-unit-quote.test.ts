@@ -4,7 +4,7 @@ import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { harness } from './support/harness';
 import { ScalablePressClient } from '../src/vendor/scalablepress/scalablepress.client';
 import { ScalablePressImportSchema } from '../src/vendor/scalablepress/scalablepress.service';
-import { frontPrintSpec } from '../src/vendor/scalablepress/scalablepress.personalization';
+import { frontPrintSpec, singlePrintFile } from '../src/vendor/scalablepress/scalablepress.personalization';
 import { assertDesignMode } from '../src/personalize/design-mode';
 
 const { app, prisma, fixtures, container } = harness();
@@ -202,6 +202,13 @@ it('defaults Scalable personalization to OFF and only configures front DTG produ
     expect(() => frontPrintSpec(productId, mode, false)).toThrow();
   }
   expect(frontPrintSpec(productId, 'OFF', false)).toBeNull();
+});
+
+it('keeps one shopper design from being printed on other lines', () => {
+  const first = { printFileUrl: 'https://store.test/art.png' };
+  expect(singlePrintFile([first, first])).toBe(first.printFileUrl);
+  expect(() => singlePrintFile([first, { printFileUrl: 'https://store.test/other.png' }])).toThrow(/different designs/);
+  expect(() => singlePrintFile([first, { printFileUrl: null }])).toThrow();
 });
 
 it('rejects missing or disallowed shopper design layers', () => {

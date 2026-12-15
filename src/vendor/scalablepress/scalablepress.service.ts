@@ -12,7 +12,7 @@ import type { ImageUploadService } from '../../product/image-upload.service';
 import { productPhotos, storePhotos } from './scalablepress.photos';
 import { ourSku } from './scalablepress.sku';
 import { Personalization } from '../../personalize/design-mode';
-import { configuredMode, frontPrintSpec } from './scalablepress.personalization';
+import { configuredMode, frontPrintSpec, singlePrintFile } from './scalablepress.personalization';
 import {
   SCALABLE_PRESS_DTG_FRONT_LAYOUT,
   ScalablePressApiError,
@@ -705,7 +705,7 @@ export class ScalablePressService {
           vendorProductId: link?.vendorProductId ?? '',
           color: mappedColor || p.color || '',
           size: mappedSize || p.size || '',
-          printFileUrl: design?.printFileUrl ?? link?.printFileUrl ?? null,
+          printFileUrl: i.designId ? design?.printFileUrl ?? null : link?.printFileUrl ?? null,
           quantity: i.quantity - i.returnedQuantity,
         };
       })
@@ -778,6 +778,7 @@ export class ScalablePressService {
       throw new DomainError(409, `Add a print file on the Scalable Press products page first: ${noArt.join(', ')}`);
     }
 
+    const artwork = singlePrintFile(lines);
     const address = {
       name: order.shipRecipientName,
       address1: order.shipAddressLine1,
@@ -802,12 +803,11 @@ export class ScalablePressService {
     };
 
     try {
-      const firstArt = lines[0].printFileUrl!;
       const design = await client.createDesign({
         type: 'dtg',
         sides: {
           front: {
-            artwork: firstArt,
+            artwork,
             ...SCALABLE_PRESS_DTG_FRONT_LAYOUT,
           },
         },
