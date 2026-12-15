@@ -193,7 +193,7 @@ export function createContainer(
   const cart = new CartService(prisma, pricingRules(config), config.order.currency, promotions);
   const savedItems = new SavedItemService(prisma, cart);
   const customerReturns = new CustomerReturnService(prisma, config);
-  const catalogAdmin = new CatalogAdminService(prisma, catalogImport, imageChecks, config.inventory.lowStockThreshold);
+  const catalogAdmin = new CatalogAdminService(prisma, catalogImport, imageChecks, config.inventory.lowStockThreshold, imageUploads.enabled);
   const integrations = new IntegrationService(prisma, new SecretBox(config.integrations.encryptionKey), config.integrations.timeoutMs);
   const gooten = new GootenService(prisma, integrations, catalogAdmin, config.integrations.timeoutMs, config.order.currency);
   const scalablePress = new ScalablePressService(prisma, integrations, catalogAdmin, config.integrations.timeoutMs, config.order.currency, imageUploads);

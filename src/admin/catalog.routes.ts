@@ -6,6 +6,7 @@ import { parsePageable } from '../common/pagination';
 import { ValidationError, parseBody, pathUuid } from '../common/validation';
 import type { Container } from '../container';
 import { CATALOG_ROLES } from '../routes';
+import { Personalization } from '../personalize/design-mode';
 import { auditActor } from '../audit/audit.service';
 import {
   parentSnapshots,
@@ -113,9 +114,13 @@ export function adminCatalogRoutes(c: Container): Router {
   });
   r.patch('/products/:id', ...staff, async (req, res) => {
     const id = pathUuid(req.params.id);
-    const input = parseBody(ParentUpdateSchema, req.body);
+    const { scalablePressPersonalization, ...input } = parseBody(
+      ParentUpdateSchema.extend({ scalablePressPersonalization: Personalization.optional() }), req.body,
+    );
+    const linkUpdate = scalablePressPersonalization === undefined ? undefined
+      : await c.scalablePress.prepareLinkUpdate({ parentProductId: id }, { personalization: scalablePressPersonalization });
     const before = (await parentSnapshots(c.prisma, [id])).get(id);
-    const product = await svc.updateProduct(id, input);
+    const product = await svc.updateProduct(id, input, linkUpdate);
     const after = (await parentSnapshots(c.prisma, [id])).get(id);
     if (before && after) await c.audit.record(productUpdatedEvents(auditActor(currentUser(req)), before, after));
     res.json(ok(product, 'Product updated'));

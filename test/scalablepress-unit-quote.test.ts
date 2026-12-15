@@ -225,6 +225,35 @@ it('rejects missing or disallowed shopper design layers', () => {
   expect(() => assertDesignMode('BOTH', { text: '  ' })).toThrow();
 });
 
+it('edits Scalable personalization in Products and shares the setting with vendor and shopper views', async () => {
+  const product = await fixtures.newActiveProduct(1, '25');
+  const path = '/api/admin/products/' + product.parentId;
+  const auth = 'Bearer ' + admin;
+  const read = async () => (await request(app).get(path).set('Authorization', auth).expect(200)).body.data;
+  const patch = (mode: string, extra = {}) => request(app).patch(path).set('Authorization', auth)
+    .send({ scalablePressPersonalization: mode, ...extra });
+  expect((await read()).scalablePress).toBeUndefined();
+  await patch('BOTH').expect(404);
+  const link = await prisma.vendorProductLink.create({ data: {
+    vendor: 'SCALABLE_PRESS', parentProductId: product.parentId, vendorProductId: 'readiness-unsupported',
+    vendorName: 'Fixture hoodie', markupPercent: 50, importedBy: 'fixture@example.test', printFileUrl: 'https://example.test/logo.png',
+  } });
+  const original = await read();
+  expect(original.scalablePress).toMatchObject({ personalization: 'OFF', hasDefault: true, uploadsEnabled: false });
+  await patch('UNKNOWN').expect(400);
+  await patch('PHOTO', { name: 'Invalid edit' }).expect(400);
+  expect((await read()).name).toBe(original.name);
+  await prisma.vendorProductLink.update({ where: { id: link.id }, data: { vendorProductId: 'catalog-hoodie' } });
+  for (const mode of ['PHOTO', 'TEXT', 'BOTH', 'OFF']) {
+    const saved = await patch(mode).expect(200);
+    expect(saved.body.data.scalablePress.personalization).toBe(mode);
+    const links = (await request(app).get('/api/admin/vendors/scalablepress/products').set('Authorization', auth).expect(200)).body.data;
+    expect(links.find((l: { id: string }) => l.id === link.id)).toMatchObject({ personalization: mode, printFileUrl: 'https://example.test/logo.png' });
+    const spec = (await request(app).get('/api/personalize/products/' + product.parentId).expect(200)).body.data;
+    expect(spec).toMatchObject(mode === 'OFF' ? { enabled: false } : { enabled: true, mode, requiresDesign: false });
+  }
+});
+
 it('updates Scalable personalization for an existing fixture and exposes the current mode to shoppers', async () => {
   const product = await fixtures.newActiveProduct(1, '25');
   const link = await prisma.vendorProductLink.create({ data: {

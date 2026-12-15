@@ -656,23 +656,28 @@ export class ScalablePressService {
     });
   }
 
-  async updateLink(id: string, input: z.output<typeof ScalablePressLinkUpdateSchema>) {
-    const link = await this.prisma.vendorProductLink.findFirst({ where: { id, vendor: VENDOR } });
-    if (!link) throw new ProductNotFoundError(id);
+  /** Validate with the supplier before starting the catalog edit transaction. */
+  async prepareLinkUpdate(target: { id: string } | { parentProductId: string }, input: z.output<typeof ScalablePressLinkUpdateSchema>) {
+    const link = await this.prisma.vendorProductLink.findFirst({ where: { ...target, vendor: VENDOR, parent: { deleted: false } } });
+    if (!link) throw new ProductNotFoundError('id' in target ? target.id : target.parentProductId);
     const current = configuredMode(link);
     const mode = input.personalization ?? (input.customizable === false ? 'OFF'
       : input.customizable && current === 'OFF' ? 'BOTH' : current);
     const changesMode = mode !== current || (mode === 'OFF' && link.customizable);
     const dtg = changesMode && mode !== 'OFF'
       ? (await this.productAndItems(link.vendorProductId)).product.properties?.dtg : undefined;
-    const updated = await this.prisma.vendorProductLink.update({
-      where: { id },
+    return {
+      where: { id: link.id, vendor: VENDOR, vendorProductId: link.vendorProductId },
       data: {
         printFileUrl: input.printFileUrl === undefined ? undefined : url(input.printFileUrl, 'printFileUrl') ?? null,
         customizable: changesMode ? mode !== 'OFF' : undefined,
         printSpec: changesMode ? frontPrintSpec(link.vendorProductId, mode, dtg) ?? Prisma.DbNull : undefined,
       },
-    });
+    } satisfies Prisma.VendorProductLinkUpdateArgs;
+  }
+
+  async updateLink(id: string, input: z.output<typeof ScalablePressLinkUpdateSchema>) {
+    const updated = await this.prisma.vendorProductLink.update(await this.prepareLinkUpdate({ id }, input));
     return { id, printFileUrl: updated.printFileUrl, customizable: updated.customizable, personalization: configuredMode(updated) };
   }
 

@@ -20,6 +20,7 @@ import { ImportRow, keyOf, COLUMNS, IMAGE_COLUMNS } from '../product/importer/co
 import type { CatalogImportService } from '../product/importer/import.service';
 import { SLUG } from '../product/importer/slugs';
 import { attributesOf, primaryImageUrl } from '../product/product.mapper';
+import { configuredMode, frontPrintLayout } from '../vendor/scalablepress/scalablepress.personalization';
 
 export const ADMIN_PRODUCT_SORTS = ['updatedAt', 'createdAt', 'name', 'code'] as const;
 export const ADMIN_INVENTORY_SORTS = ['sku', 'stockQuantity', 'updatedAt', 'price'] as const;
@@ -166,6 +167,7 @@ export class CatalogAdminService {
     private readonly images: ImageCheckService,
     /** Store default (LOW_STOCK_THRESHOLD); a SKU's own threshold wins. */
     private readonly lowStockThreshold: number,
+    private readonly uploadsEnabled: boolean,
   ) {}
 
   // ── Products (parents with their variant SKUs) ────────────────────────────
@@ -193,11 +195,23 @@ export class CatalogAdminService {
   }
 
   async getProduct(parentId: string) {
-    const parent = await this.prisma.parentProduct.findFirst({ where: { id: parentId, deleted: false }, include: PRODUCT_ROW_INCLUDE });
+    const parent = await this.prisma.parentProduct.findFirst({
+      where: { id: parentId, deleted: false },
+      include: {
+        ...PRODUCT_ROW_INCLUDE,
+        vendorLink: { select: { vendor: true, customizable: true, printSpec: true, printFileUrl: true } },
+      },
+    });
     if (!parent) throw new ProductNotFoundError(parentId);
     const features = (parent.keyFeatures ?? '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     return {
       ...this.toProductRow(parent),
+      scalablePress: parent.vendorLink?.vendor === 'SCALABLE_PRESS' ? {
+        personalization: configuredMode(parent.vendorLink),
+        hasDefault: !!parent.vendorLink.printFileUrl,
+        printLayout: frontPrintLayout,
+        uploadsEnabled: this.uploadsEnabled,
+      } : undefined,
       shortDescription: parent.shortDescription,
       description: parent.description,
       keyFeatures: features.length ? features : null,
@@ -271,7 +285,11 @@ export class CatalogAdminService {
   }
 
   /** Content goes on the parent; status on every variant; a new section may move the product to its department. */
-  async updateProduct(parentId: string, input: z.output<typeof ParentUpdateSchema>) {
+  async updateProduct(
+    parentId: string,
+    input: z.output<typeof ParentUpdateSchema>,
+    linkUpdate?: Prisma.VendorProductLinkUpdateToOneWithWhereWithoutParentInput,
+  ) {
     await this.prisma.$transaction(async (tx) => {
       const parent = await tx.parentProduct.findFirst({ where: { id: parentId, deleted: false } });
       if (!parent) throw new ProductNotFoundError(parentId);
@@ -294,6 +312,7 @@ export class CatalogAdminService {
           subcategoryId: input.subcategoryId,
           categoryId,
           featured: input.featured,
+          vendorLink: linkUpdate ? { update: linkUpdate } : undefined,
           keyFeatures: input.keyFeatures ? input.keyFeatures.map((f) => f.trim()).filter(Boolean).join('\n') || null : undefined,
         },
       });
