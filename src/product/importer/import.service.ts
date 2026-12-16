@@ -5,6 +5,7 @@ import { logger } from '../../common/logger';
 import { TX } from '../../db';
 import type { ImageCheckService, UrlCheck } from '../image-check';
 import { NO_STORED_IMAGES, type StoredImages } from '../image-upload.service';
+import { checkActiveProducts } from '../../vendor/scalablepress/scalablepress.activation';
 import { attributeKeysFor, attributeName } from './attributes';
 import { CodeAssigner, type ParentRef } from './code-assigner';
 import {
@@ -906,6 +907,7 @@ async function save(
     await storedImages.fillFromUploads(tx, [...new Set(images.map((i) => i.productId))]);
   }
   if (movements.length) await tx.stockMovement.createMany({ data: movements });
+  await checkActiveProducts(tx, toUpdate.map(code => parentIds.get(code)!.id), storedImages.enabled);
   return [newParents.length, toUpdate.length];
 }
 

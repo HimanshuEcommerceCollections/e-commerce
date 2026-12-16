@@ -282,21 +282,20 @@ describe('catalog import', () => {
     const header = template.split(/\r?\n/)[0];
     for (const column of ALL_COLUMNS) expect(header).toContain(column.header);
 
-    // The examples name category 'clothing', which may not exist here; every
-    // other check must pass, so that is the only reason given.
-    // As catalog staff: GS-CL-MEN-001 may already exist from another test file.
-    const report = await importer.importFile({ originalname: 'template.csv', buffer: Buffer.from(template) }, merchantId, {
+    // Test files share Postgres. A previous supplier import can already own
+    // GS-CL-MEN-001. Keep the example rows together under a fresh parent.
+    const code = sku('TEMPLATE');
+    const examples = template
+      .replaceAll('GS-CL-MEN-001', code)
+      .replaceAll('mens-cotton-crew-t-shirt-black-m', `mens-cotton-crew-t-shirt-black-m-${run.toLowerCase()}`);
+    const report = await importer.importFile({ originalname: 'template.csv', buffer: Buffer.from(examples) }, merchantId, {
       staff: true,
     });
-    expect(report.totalRows).toBe(2);
-    for (const e of report.errors) {
-      expect(["Unknown category 'clothing'", 'SKU_ID already exists in the catalog']).toContain(e.reason);
-    }
-    // The migrations seed the taxonomy, so the examples import with their attributes.
-    if (report.importedRows) {
-      const { parent } = await variantsOf('GS-CL-MEN-001');
-      expect(parent.attributes).toMatchObject({ Gender: 'Men', Fit: 'Regular' });
-      expect(report.ignoredColumns).toEqual([]);
-    }
+    expect(report.errors).toEqual([]);
+    expect(report.ignoredColumns).toEqual([]);
+    expect(report).toMatchObject({ totalRows: 2, createdRows: 2, updatedRows: 0, parentProductsCreated: 1 });
+    const { parent, variants } = await variantsOf(code);
+    expect(parent.attributes).toMatchObject({ Gender: 'Men', Fit: 'Regular' });
+    expect(variants.map(v => v.sku)).toEqual([`${code}-BLK-M`, `${code}-WHT-L`]);
   });
 });

@@ -47,6 +47,10 @@ beforeAll(async () => {
       return json(id === productId || id === 'next-stocked-shirt' ? { Red: { SML: 12 } } : { red: { sml: 0 } });
     }
     if (url.pathname === '/v2/design') {
+      if (typeof init?.body === 'string') {
+        expect(JSON.parse(init.body).sides.front.artwork).toBe('https://example.test/logo.png');
+        return json({ designId: 'quote-reference-art', mode: 'test' });
+      }
       expect(init?.body).toBeInstanceOf(FormData);
       const form = init!.body as FormData;
       expect(form.get('type')).toBe('dtg');
@@ -227,6 +231,7 @@ it('rejects missing or disallowed shopper design layers', () => {
 
 it('edits Scalable personalization in Products and shares the setting with vendor and shopper views', async () => {
   const product = await fixtures.newActiveProduct(1, '25');
+  await prisma.product.update({ where: { id: product.id }, data: { cost: 20 } });
   const path = '/api/admin/products/' + product.parentId;
   const auth = 'Bearer ' + admin;
   const read = async () => (await request(app).get(path).set('Authorization', auth).expect(200)).body.data;
@@ -254,8 +259,9 @@ it('edits Scalable personalization in Products and shares the setting with vendo
   }
 });
 
-it('updates Scalable personalization for an existing fixture and exposes the current mode to shoppers', async () => {
+it('keeps default artwork on active DTG items when uploads are disabled and rolls back invalid edits', async () => {
   const product = await fixtures.newActiveProduct(1, '25');
+  await prisma.product.update({ where: { id: product.id }, data: { cost: 20 } });
   const link = await prisma.vendorProductLink.create({ data: {
     vendor: 'SCALABLE_PRESS', parentProductId: product.parentId, vendorProductId: 'editable-hoodie',
     vendorName: 'Fixture hoodie', markupPercent: 50, importedBy: 'fixture@example.test',
@@ -264,14 +270,15 @@ it('updates Scalable personalization for an existing fixture and exposes the cur
   const patch = (body: object) => request(app).patch(path).set('Authorization', `Bearer ${admin}`).send(body);
   const spec = async () => (await request(app).get(`/api/personalize/products/${product.parentId}`).expect(200)).body.data;
   expect((await spec()).enabled).toBe(false);
+  await patch({ personalization: 'PHOTO' }).expect(400);
+  await patch({ printFileUrl: 'https://example.test/logo.png' }).expect(200);
   for (const mode of ['PHOTO', 'TEXT', 'BOTH']) {
     await patch({ personalization: mode }).expect(200);
-    expect(await spec()).toMatchObject({ enabled: true, mode, requiresDesign: true, vendor: 'SCALABLE_PRESS', printWidth: 3000 });
+    expect(await spec()).toMatchObject({ enabled: true, mode, requiresDesign: false, vendor: 'SCALABLE_PRESS', printWidth: 3000 });
   }
-  await patch({ printFileUrl: 'https://example.test/logo.png' }).expect(200);
+  await patch({ printFileUrl: '', personalization: 'TEXT' }).expect(400);
+  await patch({ printFileUrl: '', personalization: 'OFF' }).expect(400);
   expect(await spec()).toMatchObject({ enabled: true, mode: 'BOTH', requiresDesign: false });
-  await patch({ printFileUrl: '', personalization: 'TEXT' }).expect(200);
-  expect(await spec()).toMatchObject({ enabled: true, mode: 'TEXT', requiresDesign: true });
   await patch({ personalization: 'OFF' }).expect(200);
   expect((await spec()).enabled).toBe(false);
 });
@@ -310,6 +317,58 @@ it('verifies shipping and saves full supplier cost with merchandise-only markup 
   expect((await prisma.vendorProductLink.findUniqueOrThrow({ where: { parentProductId: saved.body.data.parentId } })).printFileUrl).toBeNull();
   expect(supplierPosts).toEqual(['/v2/design', '/v2/quote', '/v2/quote']);
   expect(await prisma.vendorOrder.count({ where: { vendor: 'SCALABLE_PRESS' } })).toBe(0);
+});
+
+it('rejects missing artwork, disabled uploads and any below-cost variant before active import', async () => {
+  const path = `${catalogPath}/active-${productId}`;
+  const form = { subcategoryId, status: 'ACTIVE', markupPercent: 50, skus: [redSku, blueSku] };
+  const printFileUrl = 'https://example.test/logo.png';
+  const missing = await post(path + '/import', form).expect(400);
+  expect(missing.body.data.printFileUrl).toMatch(/artwork/);
+  const disabled = await post(path + '/import', { ...form, personalization: 'TEXT' }).expect(400);
+  expect(disabled.body.data.personalization).toMatch(/uploads/);
+  await post(path + '/import', { ...form, printFileUrl }).expect(400);
+  const [red, blue] = await Promise.all(form.skus.map(async sku => {
+    const result = await post(path + '/unit-quote', { sku, printFileUrl }).expect(200);
+    const { total, shipping, pricingProof, expiresAt } = result.body.data;
+    return { sku, total, shipping, proof: pricingProof, expiresAt, sellingPrice: total };
+  }));
+  const activate = (sellingPrice?: number) => post(path + '/import', {
+    ...form, printFileUrl, quotedPrices: [red, { ...blue, sellingPrice }],
+  });
+  const low = await activate().expect(400);
+  expect(low.body.data.price).toContain('17.41');
+  await activate(17.40).expect(400);
+  const imported = await activate(17.41).expect(201);
+  const rows = await prisma.product.findMany({ where: { parentId: imported.body.data.parentId } });
+  expect(rows.map(v => v.status)).toEqual(['ACTIVE', 'ACTIVE']);
+});
+
+it('checks draft promotion, bulk activation, price and cost edits against saved Scalable settings', async () => {
+  const item = await fixtures.newActiveProduct(1, '15');
+  const parentId = item.parentId;
+  await prisma.product.update({ where: { id: item.id }, data: { status: 'DRAFT', cost: 20 } });
+  const link = await prisma.vendorProductLink.create({ data: {
+    vendor: 'SCALABLE_PRESS', parentProductId: parentId, vendorProductId: 'draft-' + productId,
+    vendorName: 'Test shirt', markupPercent: 50, importedBy: 'fixture@example.test',
+  } });
+  const patch = (path: string, body: object) => request(app).patch('/api/admin/' + path).set('Authorization', 'Bearer ' + admin).send(body);
+  const variant = (body: object) => patch('variants/' + item.id, body);
+  const bulk = () => post('/api/admin/products/status', { parentIds: [parentId], status: 'ACTIVE' });
+  await patch('products/' + parentId, { status: 'ACTIVE', name: 'Invalid' }).expect(400);
+  expect((await prisma.parentProduct.findUniqueOrThrow({ where: { id: parentId } })).name).toBe('Test Product');
+  await bulk().expect(400);
+  await patch('vendors/scalablepress/products/' + link.id, { printFileUrl: 'https://example.test/logo.png' }).expect(200);
+  await bulk().expect(400);
+  await variant({ status: 'ACTIVE' }).expect(400);
+  expect((await prisma.product.findUniqueOrThrow({ where: { id: item.id } })).status).toBe('DRAFT');
+  await variant({ price: 20 }).expect(200);
+  await bulk().expect(200);
+  await variant({ price: 19.99 }).expect(400);
+  await variant({ cost: 20.01 }).expect(400);
+  const saved = await prisma.product.findUniqueOrThrow({ where: { id: item.id } });
+  expect([Number(saved.price), Number(saved.cost), saved.status]).toEqual([20, 20, 'ACTIVE']);
+  await variant({ status: 'DRAFT', price: 12 }).expect(200);
 });
 
 it('preserves imports that use the earlier signed total without shipping', async () => {
