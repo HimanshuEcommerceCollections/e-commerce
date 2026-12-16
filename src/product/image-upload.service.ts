@@ -80,6 +80,21 @@ export class ImageUploadService {
     if (!body.length) throw new DomainError(400, 'The image file is empty');
     if (body.length > maxBytes) throw tooLarge(maxBytes);
     const { width, height, format } = inspect(body);
+    return this.writeFile(body, uploadedBy, width, height, format);
+  }
+
+  /** Only the server-side screen print renderer can produce EPS. Public uploads stay image-only. */
+  async storeScreenPrint(key: string, ink: 'black' | 'white', uploadedBy: string | null) {
+    const source = await this.storage.get(key);
+    if (!source) throw new DomainError(400, 'Upload the screen print again');
+    const { screenArt } = await import('../personalize/screen-art.js');
+    const eps = await screenArt(source, ink);
+    const { width, height } = inspect(source);
+    return this.writeFile(eps, uploadedBy, width, height, { ext: 'eps', contentType: 'application/postscript' });
+  }
+
+  private async writeFile(body: Buffer, uploadedBy: string | null, width: number, height: number,
+    format: { ext: string; contentType: string }): Promise<StoredImage> {
     const storageKey = newKey(width, height, format.ext);
     const url = await this.storage.put(storageKey, body, format.contentType);
     const image = { url, storageKey, width, height, contentType: format.contentType, fileSizeBytes: body.length };
