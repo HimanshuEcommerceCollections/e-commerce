@@ -11,11 +11,14 @@ it('saves shopper artwork using isolated storage and rechecks allowed layers at 
   const product = await fixtures.newActiveProduct(2, '28');
   const vendor = 'SCALABLE_PRESS';
   const vendorProductId = 'fixture-hoodie';
-  await prisma.product.update({ where: { id: product.id }, data: { supplierId: vendor } });
+  await prisma.product.update({ where: { id: product.id }, data: { supplierId: vendor, cost: 21, status: 'DRAFT' } });
   const link = await prisma.vendorProductLink.create({ data: {
     vendor, vendorProductId, parentProductId: product.parentId, vendorName: 'Fixture hoodie', markupPercent: 50,
     importedBy: 'fixture@example.test', customizable: true, printSpec: frontPrintSpec(vendorProductId, 'PHOTO', true)!,
   } });
+  const admin = await fixtures.registerUser('ROLE_ADMIN');
+  await request(app).post('/api/admin/products/status').set('Authorization', 'Bearer ' + admin)
+    .send({ parentIds: [product.parentId], status: 'ACTIVE' }).expect(200);
   const spec = await request(app).get(`/api/personalize/products/${product.parentId}`).expect(200);
   expect(spec.body.data).toMatchObject({ mode: 'PHOTO', uploadsEnabled: true, requiresDesign: true });
   const upload = async (side: number) => (await request(app).post('/api/personalize/uploads')

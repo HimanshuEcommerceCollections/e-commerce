@@ -21,6 +21,7 @@ import type { CatalogImportService } from '../product/importer/import.service';
 import { SLUG } from '../product/importer/slugs';
 import { attributesOf, primaryImageUrl } from '../product/product.mapper';
 import { savedPrint } from '../vendor/scalablepress/print-method';
+import { checkActiveProducts } from '../vendor/scalablepress/scalablepress.activation';
 import { configuredMode, frontPrintLayout } from '../vendor/scalablepress/scalablepress.personalization';
 
 export const ADMIN_PRODUCT_SORTS = ['updatedAt', 'createdAt', 'name', 'code'] as const;
@@ -324,15 +325,20 @@ export class CatalogAdminService {
       if (input.status) {
         await tx.product.updateMany({ where: { parentId, deleted: false }, data: { status: input.status } });
       }
+      await checkActiveProducts(tx, [parentId], this.uploadsEnabled);
     });
     return this.getProduct(parentId);
   }
 
   /** FR-IM-11: publish or unpublish many products at once. */
   async setStatus(input: z.output<typeof BulkStatusSchema>) {
-    const { count } = await this.prisma.product.updateMany({
-      where: { parentId: { in: input.parentIds }, deleted: false, parent: { deleted: false } },
-      data: { status: input.status },
+    const { count } = await this.prisma.$transaction(async (tx) => {
+      const result = await tx.product.updateMany({
+        where: { parentId: { in: input.parentIds }, deleted: false, parent: { deleted: false } },
+        data: { status: input.status },
+      });
+      if (input.status === 'ACTIVE') await checkActiveProducts(tx, input.parentIds, this.uploadsEnabled);
+      return result;
     });
     return { products: new Set(input.parentIds).size, variantsUpdated: count, status: input.status };
   }
@@ -410,6 +416,7 @@ export class CatalogAdminService {
           version: { increment: 1 },
         };
         const updated = await tx.product.update({ where: { id }, data, include: INVENTORY_INCLUDE });
+        if (updated.status === 'ACTIVE') await checkActiveProducts(tx, [v.parentId], this.uploadsEnabled);
         if (input.stockQuantity !== undefined && input.stockQuantity !== v.stockQuantity) {
           await tx.stockMovement.create({
             data: {
