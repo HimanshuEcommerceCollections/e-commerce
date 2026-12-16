@@ -10,12 +10,15 @@ type PricedVariant = { sku: string; price: Prisma.Decimal; cost: Prisma.Decimal 
 export function checkActivation(settings: PrintSettings, uploadsEnabled: boolean, variants: PricedVariant[]) {
   if (!variants.length) return;
   if (!settings.printFileUrl?.trim()) {
-    if (savedPrint(settings.printSpec).printMethod !== 'dtg' || configuredMode(settings) === 'OFF') {
+    if (configuredMode(settings) === 'OFF') {
       throw new ValidationError({ printFileUrl: 'Add production artwork in Scalable Press print settings or keep the product in draft.' });
     }
     if (!uploadsEnabled) {
       throw new ValidationError({ personalization: 'Customer uploads are off. Enable uploads or add default artwork before activation.' });
     }
+  }
+  if (settings.printFileUrl && savedPrint(settings.printSpec).printMethod === 'screenprint' && configuredMode(settings) !== 'OFF') {
+    throw new ValidationError({ printFileUrl: 'Remove the fixed artwork before enabling customer screen prints.' });
   }
   for (const { sku, price, cost } of variants) {
     if (!cost || cost.lte(0)) throw new ValidationError({ cost: `${sku} needs a verified supplier cost before activation.` });

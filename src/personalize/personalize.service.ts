@@ -6,6 +6,7 @@ import type { Db } from '../db';
 import type { ImageUploadService } from '../product/image-upload.service';
 import type { GootenService, PrintSpec } from '../vendor/gooten/gooten.service';
 import { assertDesignMode, designMode } from './design-mode';
+import { savedPrint } from '../vendor/scalablepress/print-method';
 
 /**
  * Print-on-demand personalization: a shopper uploads artwork for a vendor
@@ -89,6 +90,11 @@ export async function assertDesignFits(db: Db, designId: string, product: { pare
   if (link.vendor === 'SCALABLE_PRESS') {
     if (!link.printSpec) throw new ValidationError({ designId: 'This product has no print area' });
     assertDesignMode(designMode(link.printSpec), design.placement);
+    const choice = savedPrint(link.printSpec);
+    if (choice.printMethod === 'screenprint' && (!design.printFileUrl.endsWith('.eps') ||
+      (design.placement as { ink?: string })?.ink !== choice.ink)) {
+      throw new ValidationError({ designId: 'The screen print settings changed. Create a new design.' });
+    }
   }
   return design;
 }
@@ -101,9 +107,10 @@ export async function assertPlainAllowed(db: Db, product: { parentId: string; su
   if (product.supplierId === null) return;
   const link = await db.vendorProductLink.findUnique({
     where: { parentProductId: product.parentId },
-    select: { customizable: true, printFileUrl: true },
+    select: { customizable: true, printFileUrl: true, vendor: true, printSpec: true },
   });
-  if (link?.customizable && !link.printFileUrl) {
+  if (link?.customizable && (!link.printFileUrl ||
+      (link.vendor === 'SCALABLE_PRESS' && savedPrint(link.printSpec).printMethod === 'screenprint'))) {
     throw new ValidationError({ designId: 'Add your design to buy this product' });
   }
 }
@@ -127,9 +134,9 @@ export class PersonalizeService {
       enabled: true as const,
       parentProductId,
       vendor: link.vendor,
-      ...(link.vendor === 'SCALABLE_PRESS' ? { mode: designMode(spec) } : {}),
+      ...(link.vendor === 'SCALABLE_PRESS' ? { mode: designMode(spec), ...savedPrint(spec) } : {}),
       /** No standard artwork: the shopper must add their own design to buy it. */
-      requiresDesign: !link.printFileUrl,
+      requiresDesign: !link.printFileUrl || (link.vendor === 'SCALABLE_PRESS' && savedPrint(spec).printMethod === 'screenprint'),
       uploadsEnabled: this.images.enabled,
       maxUploadBytes: 4 * 1024 * 1024,
       printWidth: spec.width,
@@ -164,15 +171,21 @@ export class PersonalizeService {
       throw new ValidationError({ printFileUrl: `must be ${spec.width}×${spec.height} or the same shape` });
     }
 
+    const choice = link.vendor === 'SCALABLE_PRESS' ? savedPrint(spec) : undefined;
+    const ink = choice?.printMethod === 'screenprint' ? choice.ink : undefined;
+    if (ink && (print.width !== spec.width || print.height !== spec.height || print.uploadedBy !== userId)) {
+      throw new ValidationError({ printFileUrl: 'Upload a new full-size design for this screen print.' });
+    }
+    const production = ink ? await this.images.storeScreenPrint(print.storageKey, ink, userId) : print;
     const design = await this.prisma.podDesign.create({
       data: {
         parentProductId: input.parentProductId,
         userId,
-        printFileUrl: print.url,
+        printFileUrl: production.url,
         printWidth: print.width,
         printHeight: print.height,
         previewUrl: preview.url,
-        placement: input.placement as Prisma.InputJsonValue,
+        placement: (ink ? { ...input.placement, ink } : input.placement) as Prisma.InputJsonValue,
         vendorSku: spec.vendorSku,
       },
     });
@@ -202,6 +215,6 @@ export class PersonalizeService {
     const meta = this.images.describe(url);
     const row = meta ? await this.prisma.imageUpload.findUnique({ where: { storageKey: meta.storageKey } }) : null;
     if (!row || row.deletedAt) throw new ValidationError({ [field]: 'upload the image first' });
-    return { url: row.url, width: row.width, height: row.height, contentType: row.contentType };
+    return row;
   }
 }

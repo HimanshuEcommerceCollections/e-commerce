@@ -53,6 +53,10 @@ beforeAll(async () => {
       }
       expect(init?.body).toBeInstanceOf(FormData);
       const form = init!.body as FormData;
+      if (form.get('type') === 'screenprint') {
+        expect(form.get('sides[front][colors][0]')).toBe('white');
+        return json({ designId: 'quote-reference-art', mode: 'test' });
+      }
       expect(form.get('type')).toBe('dtg');
       expect(form.get('sides[front][dimensions][width]')).toBe('10');
       const artwork = form.get('sides[front][artwork]');
@@ -100,7 +104,7 @@ beforeAll(async () => {
         name: 'DTG shirt',
         type: 'Garment',
         available: true,
-        properties: { dtg: !url.pathname.endsWith('/readiness-unsupported') },
+        properties: { dtg: !url.pathname.endsWith('/readiness-unsupported'), screenprint: url.pathname.endsWith('/screen-ink-fixture') },
         image: { url: 'https://cdn.scalable.test/shirt.png' },
       });
     }
@@ -196,7 +200,7 @@ it('streams checked matches without waiting on slower workers and stops scheduli
   }
 });
 
-it('defaults Scalable personalization to OFF and only configures front DTG products', () => {
+it('defaults API personalization to OFF and verifies DTG support for DTG templates', () => {
   const base = { subcategoryId, markupPercent: 50, status: 'DRAFT' };
   expect(ScalablePressImportSchema.parse(base).personalization).toBe('OFF');
   expect(ScalablePressImportSchema.safeParse({ ...base, personalization: 'OTHER' }).success).toBe(false);
@@ -417,4 +421,32 @@ it('verifies a stocked front DTG variant through a signed sample quote without i
   expect(unitLines.slice(quoteRequestStart)).toHaveLength(3);
   expect(unitLines.slice(quoteRequestStart).filter(({ id }) => id === 'readiness-fallback').map(({ color }) => color)).toEqual(['red', 'blue']);
   expect(supplierPosts).not.toContain('/v2/order');
+});
+
+it('changes customer ink only for the exact draft with signed pricing and keeps the selling price', async () => {
+  const product = await fixtures.newActiveProduct(1, '28');
+  const vendorProductId = 'screen-ink-fixture';
+  await prisma.product.update({ where: { id: product.id }, data: { status: 'DRAFT', cost: 21, supplierId: 'SCALABLE_PRESS' } });
+  const link = await prisma.vendorProductLink.create({ data: {
+    vendor: 'SCALABLE_PRESS', parentProductId: product.parentId, vendorProductId, vendorName: 'Screen tee',
+    markupPercent: 50, importedBy: 'fixture@example.test', printSpec: { printMethod: 'screenprint', ink: 'black' },
+    skuMap: { [product.sku]: redSku },
+  } });
+  const getQuote = async (sku: string) => {
+    const q = (await post(`${catalogPath}/${vendorProductId}/unit-quote`, { sku, printMethod: 'screenprint', ink: 'white' })).body.data;
+    return { sku, total: q.total, shipping: q.shipping, expiresAt: q.expiresAt, proof: q.pricingProof, ink: q.ink };
+  };
+  const save = (screenQuote: object) => request(app).patch('/api/admin/vendors/scalablepress/products/' + link.id)
+    .set('Authorization', 'Bearer ' + admin).send({ personalization: 'BOTH', screenQuote });
+  const quote = await getQuote(redSku);
+  await save({ ...quote, ink: 'black' }).expect(409);
+  await save(await getQuote(blueSku)).expect(400);
+  expect((await prisma.vendorProductLink.findUniqueOrThrow({ where: { id: link.id } })).customizable).toBe(false);
+  await save(quote).expect(200);
+  const after = await prisma.product.findUniqueOrThrow({ where: { id: product.id } });
+  expect([Number(after.cost), Number(after.price), after.status]).toEqual([16.41, 28, 'DRAFT']);
+  const stored = await prisma.vendorProductLink.findUniqueOrThrow({ where: { id: link.id } });
+  expect(stored.printSpec).toMatchObject({ printMethod: 'screenprint', ink: 'white', mode: 'BOTH' });
+  await prisma.product.update({ where: { id: product.id }, data: { status: 'INACTIVE' } });
+  await save(quote).expect(409);
 });
