@@ -606,6 +606,12 @@ export class CatalogAdminService {
     const min = prices.reduce<Prisma.Decimal | null>((a, b) => (a === null || b.lt(a) ? b : a), null);
     const max = prices.reduce<Prisma.Decimal | null>((a, b) => (a === null || b.gt(a) ? b : a), null);
     const statuses = [...new Set(p.variants.map((v) => v.status))];
+    // Match the storefront's lead SKU without changing the editor's SKU order.
+    const live = p.variants.filter((v) => v.status === 'ACTIVE').sort((a, b) =>
+      Number(b.stockQuantity > 0) - Number(a.stockQuantity > 0) ||
+      b.createdAt.getTime() - a.createdAt.getTime() ||
+      a.id.localeCompare(b.id),
+    )[0];
     const updated = p.variants.reduce((d, v) => (v.updatedAt > d ? v.updatedAt : d), p.updatedAt);
     const ref = (c: { id: string; name: string } | null) => (c ? { id: c.id, name: c.name } : null);
     return {
@@ -625,6 +631,7 @@ export class CatalogAdminService {
       brokenImages: p.variants.reduce((n, v) => n + v.images.filter((i) => i.checkStatus === 'BROKEN').length, 0),
       /** The variants' status when they agree, otherwise MIXED. */
       status: statuses.length === 1 ? statuses[0] : 'MIXED',
+      storefrontSlug: live?.urlSlug || live?.id || null,
       primaryImageUrl: primaryImageUrl(p.variants[0]?.images ?? []),
       updatedAt: updated,
     };
