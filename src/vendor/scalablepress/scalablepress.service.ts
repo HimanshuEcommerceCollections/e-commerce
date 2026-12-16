@@ -10,6 +10,7 @@ import { recordOrderEvent } from '../../order/order-events';
 import { LIVE_PARENT, vendorProductCounts } from '../../product/live-products';
 import type { ImageUploadService } from '../../product/image-upload.service';
 import { productPhotos, storePhotos } from './scalablepress.photos';
+import { checkActivation, checkActiveProducts } from './scalablepress.activation';
 import { ourSku } from './scalablepress.sku';
 import { Personalization } from '../../personalize/design-mode';
 import { choosePrint, methodsFor, layoutFor, printFields, samePrint, savedPrint } from './print-method';
@@ -552,9 +553,6 @@ export class ScalablePressService {
 
     const markup = input.markupPercent ?? new Prisma.Decimal(50);
     const printFileUrl = url(input.printFileUrl, 'printFileUrl');
-    if (fixed && input.status === 'ACTIVE' && !printFileUrl) {
-      throw new ValidationError({ printFileUrl: 'Add production artwork before making this product active' });
-    }
     if (fixed) {
       const { conn, client } = await this.connect();
       const stock = await this.supplierStock(productId, conn, client);
@@ -598,6 +596,11 @@ export class ScalablePressService {
       };
     });
 
+    const customizable = !fixed && !!printSpec;
+    if (input.status === 'ACTIVE') {
+      checkActivation({ printFileUrl, customizable, printSpec }, this.imageUploads.enabled, variants);
+      if (!input.quotedPrices) throw new ValidationError({ quotedPrices: 'Refresh supplier quotes before activation.' });
+    }
     await storePhotos(variants, this.imageUploads, staff.id);
     const created = await this.catalog.createProduct(
       {
@@ -607,7 +610,8 @@ export class ScalablePressService {
         productType: p.type?.slice(0, 100),
         shortDescription: p.description?.slice(0, 1000),
         description: p.description?.slice(0, 10000),
-        status: input.status ?? 'DRAFT',
+        // Only expose the product after its supplier costs and print settings are saved.
+        status: input.status === 'ACTIVE' ? 'DRAFT' : input.status ?? 'DRAFT',
         featured: undefined,
         variants: variants.map(({ cost: _cost, ...v }) => v),
       },
@@ -627,12 +631,16 @@ export class ScalablePressService {
           parentProductId: created.id,
           skuMap,
           printFileUrl: printFileUrl ?? null,
-          customizable: !fixed && !!printSpec,
+          customizable,
           printSpec: printSpec ?? Prisma.DbNull,
           markupPercent: markup,
           importedBy: staff.email,
         },
       });
+      if (input.status === 'ACTIVE') {
+        await tx.product.updateMany({ where: { parentId: created.id, deleted: false }, data: { status: 'ACTIVE' } });
+        await checkActiveProducts(tx, [created.id], this.imageUploads.enabled);
+      }
     });
 
     return { parentId: created.id, name: created.name, variants: variants.length };
@@ -704,7 +712,12 @@ export class ScalablePressService {
   }
 
   async updateLink(id: string, input: z.output<typeof ScalablePressLinkUpdateSchema>) {
-    const updated = await this.prisma.vendorProductLink.update(await this.prepareLinkUpdate({ id }, input));
+    const change = await this.prepareLinkUpdate({ id }, input);
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const link = await tx.vendorProductLink.update(change);
+      await checkActiveProducts(tx, [link.parentProductId], this.imageUploads.enabled);
+      return link;
+    });
     return { id, printFileUrl: updated.printFileUrl, customizable: updated.customizable, personalization: configuredMode(updated) };
   }
 

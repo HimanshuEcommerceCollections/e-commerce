@@ -322,10 +322,10 @@ const unsupported = () => new DomainError(415, 'Upload a JPG, PNG, WebP or GIF i
 const tooLarge = (max: number) => new DomainError(413, `The image is larger than ${Math.round(max / 1024 / 1024)} MB`);
 
 /** What catalog writers need: metadata from our URLs, and file sizes from the upload records. */
-export type StoredImages = Pick<ImageUploadService, 'describe' | 'fillFromUploads'>;
+export type StoredImages = Pick<ImageUploadService, 'describe' | 'fillFromUploads' | 'enabled'>;
 
 /** For services built without storage (tests, scripts): no URL is ours. */
-export const NO_STORED_IMAGES: StoredImages = { describe: () => null, fillFromUploads: async () => undefined };
+export const NO_STORED_IMAGES: StoredImages = { enabled: false, describe: () => null, fillFromUploads: async () => undefined };
 
 /** `products/<yyyy>/<mm>/<uuid>-<w>x<h>.<ext>`: provider-neutral, and the size travels with the URL. */
 function newKey(width: number, height: number, ext: string): string {

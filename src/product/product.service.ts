@@ -21,6 +21,7 @@ import {
 } from '../common/validation';
 import { TX, type Db } from '../db';
 import { NO_STORED_IMAGES, type DescribeImage, type StoredImages } from './image-upload.service';
+import { checkActiveProducts } from '../vendor/scalablepress/scalablepress.activation';
 import {
   PRODUCT_INCLUDE,
   toDetailResponse,
@@ -187,6 +188,7 @@ export class ProductService {
       if (updated.count === 0) throw new ConcurrentUpdateError();
 
       const fresh = await tx.product.findUniqueOrThrow({ where: { id: productId }, include: PRODUCT_INCLUDE });
+      if (fresh.status === 'ACTIVE') await checkActiveProducts(tx, [fresh.parentId], this.storedImages.enabled);
       return toDetail(tx, fresh, true);
     }, TX.default);
   }
