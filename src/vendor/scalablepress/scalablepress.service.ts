@@ -38,7 +38,7 @@ const SP_SHIP_FEATURE: Record<ShipMethod, string> = {
 
 export const ScalablePressImportSchema = z.object({
   subcategoryId: requiredUuid(),
-  /** Our price = quoted fulfillment cost × (1 + markup/100), unless staff sets it. */
+  /** Apply markup to the quoted total less verified supplier shipping, unless staff sets a price. */
   markupPercent: decimal({ positiveOrZero: true, max: 1000 }),
   status: oneOf(PRODUCT_STATUSES),
   /** Vendor SKUs (`color::size`) to import; all variants when absent (at most 100). */
@@ -445,6 +445,7 @@ export class ScalablePressService {
     const variants = chosen.map((v) => {
       const quote = quotedPrices.get(v.sku);
       const cost = new Prisma.Decimal(quote?.total ?? v.cost ?? 0);
+      const pricingBase = cost.minus(quote?.shipping ?? 0);
       if (cost.lte(0)) throw new DomainError(409, `Scalable Press has no price for ${v.sku}`);
       const sku = ourSku(productId, v.color, v.size);
       if (skuMap[sku]) throw new DomainError(409, `Two Scalable Press variants map to ${sku}; import them separately`);
@@ -456,7 +457,7 @@ export class ScalablePressService {
         variantName: v.name.slice(0, 150),
         color: v.color.slice(0, 50),
         size: v.size.slice(0, 50),
-        price: round2(quote?.sellingPrice ?? cost.mul(markup.div(100).add(1))),
+        price: round2(quote?.sellingPrice ?? pricingBase.mul(markup.div(100).add(1))),
         mrp: undefined,
         taxRate: undefined,
         stockQuantity: POD_STOCK,

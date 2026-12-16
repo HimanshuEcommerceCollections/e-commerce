@@ -27,7 +27,7 @@ const quoteTotals = z.object({
   fees: quoteMoney,
   tax: quoteMoney,
   total: quoteMoney.positive(),
-});
+}).refine(({ shipping, total }) => shipping < total, { path: ['shipping'] });
 
 export const ScalablePressUnitQuoteSchema = z.object({
   sku: skuSchema,
@@ -37,6 +37,7 @@ export const ScalablePressUnitQuoteSchema = z.object({
 export const ScalablePressQuotedPriceSchema = z.object({
   sku: skuSchema,
   total: quoteMoney.positive(),
+  shipping: quoteMoney.optional(),
   expiresAt: z.number().int().positive(),
   proof: z.string().regex(/^[a-f0-9]{64}$/),
   sellingPrice: decimal({ positive: true, max: MAX_PRICE }).optional(),
@@ -57,8 +58,12 @@ export class ScalablePressUnitQuotes {
       .digest('hex');
   }
 
-  private proof(conn: ScalablePressConnection, productId: string, sku: string, artwork: string | undefined, total: number, expiresAt: number) {
-    return this.signature(conn, ['receipt', this.standardShippingCode, ESTIMATE_DESTINATION, SCALABLE_PRESS_DTG_FRONT_LAYOUT, productId, sku, artwork ?? null, total, expiresAt]);
+  private proof(conn: ScalablePressConnection, productId: string, quote: Pick<QuotedPrice, 'sku' | 'total' | 'shipping' | 'expiresAt'>, artwork?: string) {
+    const { sku, total, shipping, expiresAt } = quote;
+    const fields = ['receipt', this.standardShippingCode, ESTIMATE_DESTINATION, SCALABLE_PRESS_DTG_FRONT_LAYOUT, productId, sku, artwork ?? null, total, expiresAt];
+    // Previously issued receipts signed only the total.
+    if (shipping !== undefined) fields.push(shipping);
+    return this.signature(conn, fields);
   }
 
   private async design(client: ScalablePressClient, conn: ScalablePressConnection, artwork?: string) {
@@ -113,6 +118,7 @@ export class ScalablePressUnitQuotes {
     const blank = quoteMoney.safeParse(breakdown?.blanks);
     const printing = quoteMoney.safeParse(breakdown?.printing);
     const expiresAt = Date.now() + RECEIPT_TTL_MS;
+    const receipt = { sku: variant.sku, total: totals.data.total, expiresAt };
     return {
       ...totals.data,
       sku: variant.sku,
@@ -123,12 +129,13 @@ export class ScalablePressUnitQuotes {
       destination: { city: ESTIMATE_DESTINATION.city, state: ESTIMATE_DESTINATION.state, zip: ESTIMATE_DESTINATION.zip },
       referenceArtwork: !artwork,
       expiresAt,
-      proof: this.proof(conn, productId, variant.sku, artwork, totals.data.total, expiresAt),
+      proof: this.proof(conn, productId, receipt, artwork),
+      pricingProof: this.proof(conn, productId, { ...receipt, shipping: totals.data.shipping }, artwork),
     };
   }
 
   verify(conn: ScalablePressConnection, productId: string, price: QuotedPrice, artwork?: string) {
-    const expected = this.proof(conn, productId, price.sku, artwork, price.total, price.expiresAt);
+    const expected = this.proof(conn, productId, price, artwork);
     if (price.expiresAt <= Date.now() || !timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(price.proof, 'hex'))) {
       throw new DomainError(409, 'The Scalable Press quote changed or expired. Refresh the quote before importing.');
     }

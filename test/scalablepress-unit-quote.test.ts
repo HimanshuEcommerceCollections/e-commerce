@@ -89,7 +89,7 @@ beforeAll(async () => {
 
 afterAll(() => vi.unstubAllGlobals());
 
-it('quotes each variant separately, rejects a changed quote, and saves the quoted and overridden prices on a draft', async () => {
+it('verifies shipping and saves full supplier cost with merchandise-only markup or an override', async () => {
   const [red, blue] = await Promise.all([redSku, blueSku].map((sku) => post(`${catalogPath}/${productId}/unit-quote`, { sku })));
   expect(red.status).toBe(200);
   expect(blue.status).toBe(200);
@@ -99,7 +99,7 @@ it('quotes each variant separately, rejects a changed quote, and saves the quote
   expect(unitLines).toHaveLength(2);
   expect(unitLines.every((line) => line.quantity === 1 && line.id === productId && line.size === 'sml')).toBe(true);
 
-  const receipt = ({ sku, total, proof, expiresAt }: typeof red.body.data) => ({ sku, total, proof, expiresAt });
+  const receipt = ({ sku, total, shipping, pricingProof, expiresAt }: typeof red.body.data) => ({ sku, total, shipping, proof: pricingProof, expiresAt });
   const redPrice = receipt(red.body.data);
   const bluePrice = { ...receipt(blue.body.data), sellingPrice: 29.99 };
   const importPath = `${catalogPath}/${productId}/import`;
@@ -107,6 +107,10 @@ it('quotes each variant separately, rejects a changed quote, and saves the quote
 
   const changed = await post(importPath, { ...form, quotedPrices: [{ ...redPrice, total: 1 }, bluePrice] });
   expect(changed.status).toBe(409);
+  const changedShipping = await post(importPath, { ...form, quotedPrices: [{ ...redPrice, shipping: 0 }, bluePrice] });
+  expect(changedShipping.status).toBe(409);
+  const oldProofWithShipping = await post(importPath, { ...form, quotedPrices: [{ ...redPrice, proof: red.body.data.proof }, bluePrice] });
+  expect(oldProofWithShipping.status).toBe(409);
   expect(await prisma.vendorProductLink.count({ where: { vendor: 'SCALABLE_PRESS', vendorProductId: productId } })).toBe(0);
 
   const saved = await post(importPath, { ...form, quotedPrices: [redPrice, bluePrice] });
@@ -114,11 +118,25 @@ it('quotes each variant separately, rejects a changed quote, and saves the quote
   const rows = await prisma.product.findMany({ where: { parentId: saved.body.data.parentId }, orderBy: { color: 'asc' } });
   expect(rows.map((row) => [row.color, Number(row.cost), Number(row.price), row.status])).toEqual([
     ['blue', 17.41, 29.99, 'DRAFT'],
-    ['red', 16.41, 24.62, 'DRAFT'],
+    ['red', 16.41, 12.47, 'DRAFT'],
   ]);
   expect((await prisma.vendorProductLink.findUniqueOrThrow({ where: { parentProductId: saved.body.data.parentId } })).printFileUrl).toBeNull();
   expect(supplierPosts).toEqual(['/v2/design', '/v2/quote', '/v2/quote']);
   expect(await prisma.vendorOrder.count({ where: { vendor: 'SCALABLE_PRESS' } })).toBe(0);
+});
+
+it('preserves imports that use the earlier signed total without shipping', async () => {
+  const path = `${catalogPath}/${productId}-earlier-quote`;
+  const quote = await post(`${path}/unit-quote`, { sku: redSku });
+  expect(quote.status).toBe(200);
+  const { sku, total, proof, expiresAt } = quote.body.data;
+  const saved = await post(`${path}/import`, {
+    subcategoryId, status: 'DRAFT', markupPercent: 50, skus: [redSku],
+    quotedPrices: [{ sku, total, proof, expiresAt }],
+  });
+  expect(saved.status).toBe(201);
+  const row = await prisma.product.findFirstOrThrow({ where: { parentId: saved.body.data.parentId } });
+  expect([Number(row.cost), Number(row.price)]).toEqual([16.41, 24.62]);
 });
 
 it('preserves the blank-cost import for existing clients that send no receipts', async () => {
