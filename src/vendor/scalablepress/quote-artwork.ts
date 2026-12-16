@@ -9,26 +9,27 @@ function chunk(type: string, data: Buffer) {
   return Buffer.concat([length, payload, checksum]);
 }
 
-/** A small opaque shape on a transparent, 300 dpi canvas for quote previews. */
-export function quoteArtworkPng(widthInches: number) {
-  const size = Math.round(widthInches * 300);
+/** A small opaque shape on a transparent, canvas for quote previews. */
+export function quoteArtworkPng(widthInches: number, heightInches = widthInches, dpi = 300) {
+  const size = Math.round(widthInches * dpi);
+  const height = Math.round(heightInches * dpi);
   const margin = Math.floor(size / 5);
   const stride = 1 + size * 4;
-  const pixels = Buffer.alloc(size * stride);
-  for (let row = margin; row < size - margin; row++) {
+  const pixels = Buffer.alloc(height * stride);
+  for (let row = margin; row < height - margin; row++) {
     const start = row * stride + 1 + margin * 4;
     pixels.fill(255, start, start + (size - 2 * margin) * 4);
   }
 
   const imageHeader = Buffer.alloc(13);
   imageHeader.writeUInt32BE(size);
-  imageHeader.writeUInt32BE(size, 4);
+  imageHeader.writeUInt32BE(height, 4);
   imageHeader[8] = 8;
   imageHeader[9] = 6; // RGBA
 
   const density = Buffer.alloc(9);
-  density.writeUInt32BE(11811);
-  density.writeUInt32BE(11811, 4);
+  density.writeUInt32BE(Math.round(dpi / 0.0254));
+  density.writeUInt32BE(Math.round(dpi / 0.0254), 4);
   density[8] = 1; // Pixels per meter.
 
   return Buffer.concat([

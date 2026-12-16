@@ -1,4 +1,5 @@
 import type { PrismaClient } from '@prisma/client';
+import { configuredMode } from '../vendor/scalablepress/scalablepress.personalization';
 import { stockAlert, type AuditActor, type AuditInput } from './audit.service';
 
 /**
@@ -19,6 +20,7 @@ export interface ParentSnapshot {
   description: string | null;
   subcategory: string | null;
   featured: boolean;
+  personalization: string | null;
   keyFeatures: string | null;
   statuses: string[];
 }
@@ -26,7 +28,11 @@ export interface ParentSnapshot {
 export async function parentSnapshots(prisma: PrismaClient, ids: string[]): Promise<Map<string, ParentSnapshot>> {
   const rows = await prisma.parentProduct.findMany({
     where: { id: { in: [...new Set(ids)] } },
-    include: { subcategory: { select: { name: true } }, variants: { where: { deleted: false }, select: { status: true } } },
+    include: {
+      subcategory: { select: { name: true } },
+      variants: { where: { deleted: false }, select: { status: true } },
+      vendorLink: { select: { vendor: true, customizable: true, printSpec: true } },
+    },
   });
   return new Map(
     rows.map((p) => [
@@ -42,6 +48,7 @@ export async function parentSnapshots(prisma: PrismaClient, ids: string[]): Prom
         description: p.description,
         subcategory: p.subcategory?.name ?? null,
         featured: p.featured,
+        personalization: p.vendorLink?.vendor === 'SCALABLE_PRESS' ? configuredMode(p.vendorLink) : null,
         keyFeatures: p.keyFeatures,
         statuses: [...new Set(p.variants.map((v) => v.status))].sort(),
       },
@@ -77,6 +84,7 @@ const CONTENT_FIELDS: Array<[keyof ParentSnapshot, string]> = [
   ['productType', 'Product type'],
   ['subcategory', 'Subcategory'],
   ['featured', 'Featured'],
+  ['personalization', 'Customer personalization'],
   ['shortDescription', 'Short description'],
   ['description', 'Description'],
   ['keyFeatures', 'Key features'],

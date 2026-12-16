@@ -1,4 +1,6 @@
 import { DomainError } from '../../common/errors';
+import { logger } from '../../common/logger';
+import { dtgLayout, layoutFor, type PrintChoice } from './print-method';
 import { quoteArtworkPng } from './quote-artwork';
 
 /**
@@ -51,7 +53,10 @@ export interface ScalablePressProduct {
   properties?: {
     brand?: string;
     style?: string;
+    alternateStyles?: { SANMAR?: string };
     dtg?: boolean;
+    screenprint?: boolean;
+    poster?: boolean;
     material?: string;
     startingAtPrice?: number;
     sla?: { days?: number };
@@ -72,16 +77,14 @@ export interface ScalablePressItem {
 /** GET /v2/products/:id/items -> { [color]: { [size]: ScalablePressItem } } */
 export type ScalablePressItemsMatrix = Record<string, Record<string, ScalablePressItem>>;
 
-export const SCALABLE_PRESS_DTG_FRONT_LAYOUT = {
-  dimensions: { width: 10 },
-  position: { horizontal: 'C', offset: { top: 2 } },
-};
+export const SCALABLE_PRESS_DTG_FRONT_LAYOUT = dtgLayout;
 
 export interface ScalablePressDesignRequest {
   type: 'dtg' | 'screenprint' | 'sublimation' | 'case' | 'mug' | 'poster' | 'embroidery';
   sides: {
     front: {
       artwork: string;
+      colors?: string[];
       dimensions?: { width?: number; height?: number };
       position?: { horizontal?: string; offset?: { top?: number; left?: number } };
     };
@@ -195,7 +198,7 @@ export class ScalablePressClient {
     return `Basic ${Buffer.from(`:${this.conn.apiKey}`).toString('base64')}`;
   }
 
-  private async request<T>(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: 'GET' | 'POST' | 'DELETE', path: string, body?: unknown, timeoutMs = this.conn.timeoutMs): Promise<T> {
     const base = this.conn.apiBaseUrl.replace(/\/+$/, '');
     const url = `${base}${path.startsWith('/') ? path : `/${path}`}`;
     const headers: Record<string, string> = {
@@ -212,7 +215,7 @@ export class ScalablePressClient {
         method,
         headers,
         body: body instanceof FormData ? body : body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(this.conn.timeoutMs),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
       const timedOut = err instanceof Error && err.name === 'TimeoutError';
@@ -230,6 +233,7 @@ export class ScalablePressClient {
     }
 
     if (!res.ok) {
+      if (res.status === 429) logger('scalablepress').warn(`Supplier rate limit (429) on ${method} ${path.split('/')[2]}`);
       const status = res.status >= 400 && res.status < 500 ? 409 : 502;
       throw new ScalablePressApiError(status, formatScalablePressError(parsed, res.status, res.statusText), parsed);
     }
@@ -253,19 +257,36 @@ export class ScalablePressClient {
     return this.request<ScalablePressItemsMatrix>('GET', `/v2/products/${encodeURIComponent(productId)}/items`);
   }
 
+  getProductAvailability(productId: string) {
+    const path = `/v2/products/${encodeURIComponent(productId)}/availability`;
+    return this.request<unknown>('GET', path, undefined, Math.min(this.conn.timeoutMs, 4000));
+  }
+
   createDesign(body: ScalablePressDesignRequest) {
     return this.request<ScalablePressDesignResponse>('POST', '/v2/design', body);
   }
 
-  createQuoteDesign() {
-    const { dimensions, position } = SCALABLE_PRESS_DTG_FRONT_LAYOUT;
+  createQuoteDesign(choice: PrintChoice = { printMethod: 'dtg' }) {
+    const { dimensions, position, colors } = layoutFor(choice);
     const form = new FormData();
     form.set('name', 'Ecommerce Collections quote preview');
-    form.set('type', 'dtg');
-    form.set('sides[front][artwork]', new Blob([new Uint8Array(quoteArtworkPng(dimensions.width))], { type: 'image/png' }), 'quote-preview.png');
+    form.set('type', choice.printMethod);
+    if (colors) {
+      // One named ink, matching the production artwork contract.
+      const gray = choice.ink === 'white' ? 1 : 0;
+      const eps = ['%!PS-Adobe-3.0 EPSF-3.0', '%%BoundingBox: 0 0 720 720', '%%EndComments',
+        gray + ' setgray', '360 360 300 0 360 arc fill', 'showpage', '%%EOF', ''].join('\n');
+      form.set('sides[front][colors][0]', colors[0]);
+      form.set('sides[front][artwork]', new Blob([eps], { type: 'application/postscript' }), 'quote-preview.eps');
+    } else {
+      const png = choice.printMethod === 'poster' ? quoteArtworkPng(17, 11, 100) : quoteArtworkPng(dimensions.width);
+      form.set('sides[front][artwork]', new Blob([new Uint8Array(png)], { type: 'image/png' }), 'quote-preview.png');
+    }
     form.set('sides[front][dimensions][width]', String(dimensions.width));
-    form.set('sides[front][position][horizontal]', position.horizontal);
-    form.set('sides[front][position][offset][top]', String(position.offset.top));
+    if (position) {
+      form.set('sides[front][position][horizontal]', position.horizontal);
+      form.set('sides[front][position][offset][top]', String(position.offset.top));
+    }
     return this.request<ScalablePressDesignResponse>('POST', '/v2/design', form);
   }
 

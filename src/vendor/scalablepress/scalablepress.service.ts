@@ -8,8 +8,13 @@ import type { ConnectionResult, IntegrationService, ResolvedIntegration } from '
 import { PROVIDERS } from '../../integrations/providers';
 import { recordOrderEvent } from '../../order/order-events';
 import { LIVE_PARENT, vendorProductCounts } from '../../product/live-products';
+import type { ImageUploadService } from '../../product/image-upload.service';
+import { productPhotos, storePhotos } from './scalablepress.photos';
+import { ourSku } from './scalablepress.sku';
+import { Personalization } from '../../personalize/design-mode';
+import { choosePrint, methodsFor, layoutFor, printFields, samePrint, savedPrint } from './print-method';
+import { configuredMode, frontPrintLayout, frontPrintSpec, singlePrintFile } from './scalablepress.personalization';
 import {
-  SCALABLE_PRESS_DTG_FRONT_LAYOUT,
   ScalablePressApiError,
   ScalablePressClient,
   type ScalablePressCategory,
@@ -24,19 +29,34 @@ export const VENDOR = 'SCALABLE_PRESS';
 export const SP_CATALOG_SHOW = ['all', 'imported', 'not-imported'] as const;
 export type SpCatalogShow = (typeof SP_CATALOG_SHOW)[number];
 export const POD_STOCK = 9999;
-const SKU_PREFIX = 'SP-';
 const CACHE_MS = 15 * 60 * 1000;
+const STOCK_CACHE_MS = 60 * 1000;
+const STOCK_CACHE_LIMIT = 1000;
+const STOCK_PAGE_SIZE = 50;
+const STOCK_CONCURRENCY = 10;
+const READINESS_QUOTE_ATTEMPTS = 2;
+const stockSchema = z.record(z.string(), z.record(z.string(), z.number().int().nonnegative()));
+type SupplierStock = Map<string, number>;
+type StockProgress = {
+  checked: number;
+  candidates: number;
+  unverified: number;
+  product?: { id: string; inStockVariants: number };
+};
 
-export const SP_SHIP_METHODS = ['STANDARD', 'EXPEDITED', 'OVERNIGHT'] as const;
+const stockKey = (color: string, size: string) => `${color.trim().toLowerCase()}::${size.trim().toLowerCase()}`;
+
+export const SP_SHIP_METHODS = ['STANDARD', 'EXPEDITED', 'OVERNIGHT', 'SUPPLIER_DEFAULT'] as const;
 type ShipMethod = (typeof SP_SHIP_METHODS)[number];
 
-const SP_SHIP_FEATURE: Record<ShipMethod, string> = {
+const SP_SHIP_FEATURE: Record<Exclude<ShipMethod, 'SUPPLIER_DEFAULT'>, string> = {
   STANDARD: 'US-STD',
   EXPEDITED: 'US-EXP',
   OVERNIGHT: 'US-OVN',
 };
 
 export const ScalablePressImportSchema = z.object({
+  ...printFields,
   subcategoryId: requiredUuid(),
   /** Apply markup to the quoted total less verified supplier shipping, unless staff sets a price. */
   markupPercent: decimal({ positiveOrZero: true, max: 1000 }),
@@ -46,6 +66,7 @@ export const ScalablePressImportSchema = z.object({
   name: optionalString({ max: 255 }),
   brand: optionalString({ max: 100 }),
   printFileUrl: optionalString({ max: 2048 }),
+  personalization: Personalization.default('OFF'),
   /** Older clients may still import with the blank-cost markup. */
   quotedPrices: z.array(ScalablePressQuotedPriceSchema).min(1).max(100).optional(),
 });
@@ -53,6 +74,9 @@ export const ScalablePressImportSchema = z.object({
 export const ScalablePressLinkUpdateSchema = z.object({
   printFileUrl: optionalString({ max: 2048 }),
   customizable: z.boolean().optional(),
+  personalization: Personalization.optional(),
+}).refine((v) => v.customizable === undefined || v.personalization === undefined || v.customizable === (v.personalization !== 'OFF'), {
+  path: ['personalization'], message: 'Conflicting personalization settings',
 });
 
 export const ScalablePressSubmitSchema = z.object({
@@ -71,11 +95,6 @@ const url = (v: string | undefined, field: string) => {
 };
 
 const round2 = (n: Prisma.Decimal) => n.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
-
-const slugPart = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
-
-const ourSku = (productId: string, color: string, size: string) =>
-  `${SKU_PREFIX}${slugPart(productId).slice(0, 40)}-${slugPart(color).slice(0, 30)}-${slugPart(size).slice(0, 15)}`.slice(0, 100);
 
 function countryCode(country: string): string {
   const c = country.trim();
@@ -110,29 +129,6 @@ function toConnection(i: ResolvedIntegration, timeoutMs: number): ScalablePressC
   };
 }
 
-function productImages(p: ScalablePressProduct): string[] {
-  const urls: string[] = [];
-  if (p.image?.url) urls.push(p.image.url);
-  for (const img of p.additionalImages ?? []) {
-    if (img.url) urls.push(img.url);
-  }
-  for (const c of p.colors ?? []) {
-    for (const img of c.images ?? []) {
-      if (img.url) urls.push(img.url);
-    }
-  }
-  return [...new Set(urls)];
-}
-
-function colorImageMap(p: ScalablePressProduct): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const c of p.colors ?? []) {
-    const front = c.images?.find((img) => img.label?.toLowerCase() === 'front')?.url ?? c.images?.[0]?.url;
-    if (front) map.set(c.name.toLowerCase(), front);
-  }
-  return map;
-}
-
 interface FlatVariant {
   sku: string;
   color: string;
@@ -140,12 +136,9 @@ interface FlatVariant {
   name: string;
   cost: number | null;
   quantity: number;
-  imageUrl: string | null;
 }
 
-function flattenItems(productId: string, p: ScalablePressProduct, matrix: ScalablePressItemsMatrix): FlatVariant[] {
-  const byColor = colorImageMap(p);
-  const fallback = productImages(p)[0] ?? null;
+function flattenItems(p: ScalablePressProduct, matrix: ScalablePressItemsMatrix): FlatVariant[] {
   const out: FlatVariant[] = [];
   for (const [colorKey, sizes] of Object.entries(matrix ?? {})) {
     for (const [sizeKey, item] of Object.entries(sizes ?? {})) {
@@ -159,7 +152,6 @@ function flattenItems(productId: string, p: ScalablePressProduct, matrix: Scalab
         name: `${color} / ${size}`,
         cost,
         quantity: item.quantity ?? 0,
-        imageUrl: byColor.get(color.toLowerCase()) ?? fallback,
       });
     }
   }
@@ -174,7 +166,6 @@ function flattenItems(productId: string, p: ScalablePressProduct, matrix: Scalab
           name: `${c.name} / ${size}`,
           cost: fallbackCost,
           quantity: 0,
-          imageUrl: byColor.get(c.name.toLowerCase()) ?? fallback,
         });
       }
     }
@@ -186,7 +177,10 @@ export class ScalablePressService {
   private categoriesCache = new Map<string, { at: number; categories: ScalablePressCategory[] }>();
   private categoryCache = new Map<string, { at: number; detail: ScalablePressCategoryDetail }>();
   private productCache = new Map<string, { at: number; product: ScalablePressProduct; items: ScalablePressItemsMatrix }>();
+  private readonly availabilityCache = new Map<string, { expiresAt: number; stock: Promise<SupplierStock | null> }>();
   private readonly unitQuotes = new ScalablePressUnitQuotes(SP_SHIP_FEATURE.STANDARD);
+  // Each cached availability snapshot belongs to a single product and connection.
+  private readonly readiness = new WeakMap<SupplierStock, ReturnType<ScalablePressService['checkReadiness']>>();
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -194,6 +188,7 @@ export class ScalablePressService {
     private readonly catalog: CatalogAdminService,
     private readonly timeoutMs: number,
     private readonly currency: string,
+    private readonly imageUploads: ImageUploadService,
   ) {
     this.integrations.registerTester(VENDOR, (i) => this.testConnection(i));
   }
@@ -252,9 +247,9 @@ export class ScalablePressService {
     return detail;
   }
 
-  private async productAndItems(productId: string) {
-    const { conn, client } = await this.connect();
-    const key = `${conn.apiKey}:${productId}`;
+  private async productAndItems(productId: string, connection?: { conn: ScalablePressConnection; client: ScalablePressClient }) {
+    const { conn, client } = connection ?? await this.connect();
+    const key = JSON.stringify([conn.apiBaseUrl, conn.testMode, conn.apiKey, productId]);
     const hit = this.productCache.get(key);
     if (hit && Date.now() - hit.at < CACHE_MS) return hit;
     const [product, items] = await Promise.all([
@@ -267,6 +262,28 @@ export class ScalablePressService {
     const entry = { at: Date.now(), product, items };
     this.productCache.set(key, entry);
     return entry;
+  }
+
+  private supplierStock(productId: string, conn: ScalablePressConnection, client: ScalablePressClient) {
+    const key = JSON.stringify([conn.apiBaseUrl, conn.testMode, conn.apiKey, productId]);
+    const cached = this.availabilityCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) return cached.stock;
+    this.availabilityCache.delete(key);
+    if (this.availabilityCache.size >= STOCK_CACHE_LIMIT) {
+      const oldest = this.availabilityCache.keys().next().value;
+      if (oldest !== undefined) this.availabilityCache.delete(oldest);
+    }
+    const stock = client.getProductAvailability(productId).then((body) => {
+      const colors = stockSchema.parse(body);
+      return new Map(Object.entries(colors).flatMap(([color, sizes]) =>
+        Object.entries(sizes).map(([size, quantity]) => [stockKey(color, size), quantity] as const),
+      ));
+    }).catch(() => {
+      if (this.availabilityCache.get(key)?.stock === stock) this.availabilityCache.delete(key);
+      return null;
+    });
+    this.availabilityCache.set(key, { expiresAt: Date.now() + STOCK_CACHE_MS, stock });
+    return stock;
   }
 
   async status() {
@@ -318,7 +335,10 @@ export class ScalablePressService {
     };
   }
 
-  async listCatalog(search?: string, categoryId?: string, show?: SpCatalogShow) {
+  async listCatalog(
+    search?: string, categoryId?: string, show?: SpCatalogShow, stockOffset?: number,
+    stream?: { stopped: () => boolean; emit: (progress: StockProgress) => void },
+  ) {
     const [cats, links, live] = await Promise.all([
       this.categories(),
       this.prisma.vendorProductLink.findMany({
@@ -347,31 +367,69 @@ export class ScalablePressService {
         categoryId: selectedCategory,
         importedParentId: imported.get(p.id) ?? null,
         live: liveIds.has(p.id),
-      }))
-      .sort((a, b) => a.name.localeCompare(b.name));
+      }));
+    // Start streaming with the supplier's featured styles. Keep legacy pages and plain browsing alphabetical.
+    if (!stream) rows.sort((a, b) => a.name.localeCompare(b.name));
 
     const inCatalog = rows.filter((r) => r.importedParentId).length;
     const counts = { all: rows.length, inCatalog, notImported: rows.length - inCatalog };
     const shown = show === 'imported' ? rows.filter((r) => r.importedParentId) : show === 'not-imported' ? rows.filter((r) => !r.importedParentId) : rows;
 
-    return {
-      products: shown,
+    const catalog = {
       selectedCategory,
       categories: cats.map((c) => ({ id: c.categoryId, name: c.name, type: c.type ?? null })),
-      total: shown.length,
       counts,
+    };
+    if (stockOffset === undefined) return { ...catalog, products: shown, total: shown.length };
+
+    const offset = Math.min(stockOffset, shown.length);
+    const batch = shown.slice(offset, offset + STOCK_PAGE_SIZE);
+    const { conn, client } = await this.connect();
+    let unverified = 0;
+    let checked = offset;
+    let next = 0;
+    type Match = (typeof shown)[number] & { inStockVariants: number };
+    const matches: Array<Match | undefined> = [];
+    // Refill each slot independently. One slow product must not stall the other nine.
+    const worker = async () => {
+      while (next < batch.length && !stream?.stopped()) {
+        const index = next++;
+        const row = batch[index];
+        const stock = await this.supplierStock(row.id, conn, client);
+        if (stream?.stopped()) return;
+        if (stock === null) unverified++;
+        const inStockVariants = stock ? [...stock.values()].filter((quantity) => quantity > 0).length : 0;
+        if (inStockVariants) matches[index] = { ...row, inStockVariants };
+        stream?.emit({ checked: ++checked, candidates: shown.length, unverified, product: matches[index] });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(STOCK_CONCURRENCY, batch.length) }, worker));
+    const products = matches.filter((row): row is Match => !!row);
+    const end = offset + batch.length;
+    return {
+      ...catalog,
+      products,
+      total: products.length,
+      stockScan: {
+        offset, end, candidates: shown.length, unverified,
+        previousOffset: offset > 0 ? Math.max(0, offset - STOCK_PAGE_SIZE) : null,
+        nextOffset: end < shown.length ? end : null,
+      },
     };
   }
 
   async catalogProduct(productId: string) {
-    const [{ product: p, items }, link] = await Promise.all([
+    const [{ product: p, items }, link, stock] = await Promise.all([
       this.productAndItems(productId),
       this.prisma.vendorProductLink.findFirst({
         where: { vendor: VENDOR, vendorProductId: productId, parent: { deleted: false } },
         select: { parentProductId: true },
       }),
+      this.connect().then(({ conn, client }) => this.supplierStock(productId, conn, client)),
     ]);
-    const variants = flattenItems(productId, p, items);
+    const variants = flattenItems(p, items);
+    const photos = productPhotos(p);
+    const colorHexCodes = new Map(p.colors?.map((color) => [color.name.trim().toLowerCase(), color.hex]));
     const startingAt = typeof p.properties?.startingAtPrice === 'number' ? Number((p.properties.startingAtPrice / 100).toFixed(2)) : null;
 
     return {
@@ -383,8 +441,12 @@ export class ScalablePressService {
       type: p.type ?? null,
       startingAtPrice: startingAt,
       currency: this.currency,
-      images: productImages(p),
+      images: [...new Set(variants.flatMap((v) => photos(v.color)))],
       available: p.available ?? true,
+      stockChecked: stock !== null,
+      printMethods: methodsFor(p),
+      printLayout: p.properties?.dtg === true ? frontPrintLayout : null,
+      uploadsEnabled: this.imageUploads.enabled,
       importedParentId: link?.parentProductId ?? null,
       variants: variants.map((v) => ({
         sku: v.sku,
@@ -393,20 +455,70 @@ export class ScalablePressService {
         color: v.color,
         size: v.size,
         name: v.name,
-        imageUrl: v.imageUrl,
+        imageUrl: photos(v.color)[0] ?? null,
+        colorHex: colorHexCodes.get(v.color.trim().toLowerCase()) ?? null,
+        supplierStock: stock ? stock.get(stockKey(v.color, v.size)) ?? 0 : null,
       })),
     };
   }
 
   async quoteVariant(productId: string, input: z.output<typeof ScalablePressUnitQuoteSchema>) {
     const [{ product, items }, { client, conn }] = await Promise.all([this.productAndItems(productId), this.connect()]);
-    if (product.properties?.dtg === false) {
-      throw new DomainError(409, 'This product does not support the front DTG quote used for import pricing');
-    }
-    const variant = flattenItems(productId, product, items).find((v) => v.sku === input.sku);
+    const choice = choosePrint(product, input);
+    const variant = flattenItems(product, items).find((v) => v.sku === input.sku);
     if (!variant) throw new ValidationError({ sku: 'unknown Scalable Press variant' });
     const artwork = url(input.printFileUrl, 'printFileUrl');
-    return this.unitQuotes.preview(client, conn, productId, variant, artwork);
+    return this.unitQuotes.preview(client, conn, productId, variant, artwork, choice);
+  }
+
+  async catalogImportReadiness(productId: string) {
+    const { conn, client } = await this.connect();
+    const stock = await this.supplierStock(productId, conn, client);
+    if (!stock) return { status: 'unverified' } as const;
+    if (![...stock.values()].some((n) => n > 0)) return { status: 'no-stock' } as const;
+    const cached = this.readiness.get(stock);
+    if (cached) return cached;
+    const pending = this.checkReadiness(productId, conn, client, stock);
+    this.readiness.set(stock, pending);
+    try {
+      const result = await pending;
+      if (result.status === 'unverified') this.readiness.delete(stock);
+      return result;
+    } catch (err) {
+      this.readiness.delete(stock);
+      throw err;
+    }
+  }
+
+  private async checkReadiness(productId: string, conn: ScalablePressConnection, client: ScalablePressClient, stock: SupplierStock) {
+    try {
+      const { product, items } = await this.productAndItems(productId, { conn, client });
+      const methods = methodsFor(product);
+      if (!methods.length) return { status: 'unsupported' } as const;
+
+      const photos = productPhotos(product);
+      const stockedVariants = flattenItems(product, items)
+        .map((variant) => ({ variant, quantity: stock.get(stockKey(variant.color, variant.size)) ?? 0 }))
+        .filter(({ quantity, variant }) => quantity > 0 && photos(variant.color).length > 0)
+        .sort((a, b) => b.quantity - a.quantity);
+      if (!stockedVariants.length) return { status: 'unverified' } as const;
+
+      // Verify a stocked variant using the same signed sample quote as the import drawer.
+      for (const printMethod of methods) {
+        const choice = choosePrint(product, { printMethod });
+        for (const { variant } of stockedVariants.slice(0, READINESS_QUOTE_ATTEMPTS)) {
+          try {
+            const quote = await this.unitQuotes.preview(client, conn, productId, variant, undefined, choice);
+            return { status: 'ready', variant: { color: variant.color, size: variant.size }, quote } as const;
+          } catch (err) {
+            if (!(err instanceof DomainError) && !(err instanceof ScalablePressApiError)) throw err;
+          }
+        }
+      }
+    } catch (err) {
+      if (!(err instanceof ScalablePressApiError)) throw err;
+    }
+    return { status: 'unverified' } as const;
   }
 
   async importProduct(productId: string, input: z.output<typeof ScalablePressImportSchema>, staff: Staff) {
@@ -419,7 +531,16 @@ export class ScalablePressService {
     }
 
     const { product: p, items } = await this.productAndItems(productId);
-    const all = flattenItems(productId, p, items);
+    const choice = choosePrint(p, input);
+    const fixed = choice.printMethod !== 'dtg';
+    if (fixed && input.personalization !== 'OFF') {
+      throw new ValidationError({ personalization: 'Screen print and poster require fixed artwork' });
+    }
+    if (fixed && (!input.quotedPrices || input.quotedPrices.some(price => price.shipping === undefined))) {
+      throw new ValidationError({ quotedPrices: 'Refresh prices for this print method before import' });
+    }
+    const printSpec = fixed ? choice : frontPrintSpec(productId, input.personalization, p.properties?.dtg);
+    const all = flattenItems(p, items);
     const wanted = input.skus ? new Set(input.skus) : null;
     const chosen = wanted ? all.filter((v) => wanted.has(v.sku)) : all;
     if (!chosen.length) throw new ValidationError({ skus: 'select at least one variant' });
@@ -431,15 +552,25 @@ export class ScalablePressService {
 
     const markup = input.markupPercent ?? new Prisma.Decimal(50);
     const printFileUrl = url(input.printFileUrl, 'printFileUrl');
+    if (fixed && input.status === 'ACTIVE' && !printFileUrl) {
+      throw new ValidationError({ printFileUrl: 'Add production artwork before making this product active' });
+    }
+    if (fixed) {
+      const { conn, client } = await this.connect();
+      const stock = await this.supplierStock(productId, conn, client);
+      if (!stock || chosen.some(v => (stock.get(stockKey(v.color, v.size)) ?? 0) <= 0)) {
+        throw new DomainError(409, 'Refresh supplier stock before importing these variants');
+      }
+    }
     const quotedPrices = new Map(input.quotedPrices?.map((price) => [price.sku, price]));
     if (input.quotedPrices) {
       if (quotedPrices.size !== input.quotedPrices.length || quotedPrices.size !== chosen.length || chosen.some((v) => !quotedPrices.has(v.sku))) {
         throw new ValidationError({ quotedPrices: 'provide one supplier quote for each selected variant' });
       }
       const { conn } = await this.connect();
-      for (const price of quotedPrices.values()) this.unitQuotes.verify(conn, productId, price, printFileUrl);
+      for (const price of quotedPrices.values()) this.unitQuotes.verify(conn, productId, price, printFileUrl, choice);
     }
-    const fallbackImages = productImages(p);
+    const photos = productPhotos(p);
     const skuMap: Record<string, string> = {};
 
     const variants = chosen.map((v) => {
@@ -450,7 +581,7 @@ export class ScalablePressService {
       const sku = ourSku(productId, v.color, v.size);
       if (skuMap[sku]) throw new DomainError(409, `Two Scalable Press variants map to ${sku}; import them separately`);
       skuMap[sku] = v.sku;
-      const images = [...new Set([v.imageUrl, ...fallbackImages].filter((u): u is string => !!u))].slice(0, 5);
+      const images = photos(v.color);
       if (!images.length) throw new DomainError(409, `Scalable Press has no image for ${v.sku}`);
       return {
         sku,
@@ -467,6 +598,7 @@ export class ScalablePressService {
       };
     });
 
+    await storePhotos(variants, this.imageUploads, staff.id);
     const created = await this.catalog.createProduct(
       {
         name: input.name ?? p.name,
@@ -495,6 +627,8 @@ export class ScalablePressService {
           parentProductId: created.id,
           skuMap,
           printFileUrl: printFileUrl ?? null,
+          customizable: !fixed && !!printSpec,
+          printSpec: printSpec ?? Prisma.DbNull,
           markupPercent: markup,
           importedBy: staff.email,
         },
@@ -535,6 +669,10 @@ export class ScalablePressService {
         markupPercent: Number(l.markupPercent),
         printFileUrl: l.printFileUrl,
         customizable: l.customizable,
+        personalization: configuredMode(l),
+        ...savedPrint(l.printSpec),
+        printLayout: savedPrint(l.printSpec).printMethod === 'dtg' ? frontPrintLayout : null,
+        uploadsEnabled: this.imageUploads.enabled,
         vendorSkus: [...new Set(Object.values(l.skuMap as Record<string, string>))],
         importedBy: l.importedBy,
         createdAt: l.createdAt,
@@ -542,17 +680,32 @@ export class ScalablePressService {
     });
   }
 
-  async updateLink(id: string, input: z.output<typeof ScalablePressLinkUpdateSchema>) {
-    const link = await this.prisma.vendorProductLink.findFirst({ where: { id, vendor: VENDOR } });
-    if (!link) throw new ProductNotFoundError(id);
-    const updated = await this.prisma.vendorProductLink.update({
-      where: { id },
+  /** Validate with the supplier before starting the catalog edit transaction. */
+  async prepareLinkUpdate(target: { id: string } | { parentProductId: string }, input: z.output<typeof ScalablePressLinkUpdateSchema>) {
+    const link = await this.prisma.vendorProductLink.findFirst({ where: { ...target, vendor: VENDOR, parent: { deleted: false } } });
+    if (!link) throw new ProductNotFoundError('id' in target ? target.id : target.parentProductId);
+    const current = configuredMode(link);
+    const mode = input.personalization ?? (input.customizable === false ? 'OFF'
+      : input.customizable && current === 'OFF' ? 'BOTH' : current);
+    if (savedPrint(link.printSpec).printMethod !== 'dtg' && mode !== 'OFF') {
+      throw new ValidationError({ personalization: 'Customer designs are available for front DTG only' });
+    }
+    const changesMode = mode !== current || (mode === 'OFF' && link.customizable);
+    const dtg = changesMode && mode !== 'OFF'
+      ? (await this.productAndItems(link.vendorProductId)).product.properties?.dtg : undefined;
+    return {
+      where: { id: link.id, vendor: VENDOR, vendorProductId: link.vendorProductId },
       data: {
         printFileUrl: input.printFileUrl === undefined ? undefined : url(input.printFileUrl, 'printFileUrl') ?? null,
-        customizable: input.customizable ?? link.customizable,
+        customizable: changesMode ? mode !== 'OFF' : undefined,
+        printSpec: changesMode ? frontPrintSpec(link.vendorProductId, mode, dtg) ?? Prisma.DbNull : undefined,
       },
-    });
-    return { id, printFileUrl: updated.printFileUrl, customizable: updated.customizable };
+    } satisfies Prisma.VendorProductLinkUpdateArgs;
+  }
+
+  async updateLink(id: string, input: z.output<typeof ScalablePressLinkUpdateSchema>) {
+    const updated = await this.prisma.vendorProductLink.update(await this.prepareLinkUpdate({ id }, input));
+    return { id, printFileUrl: updated.printFileUrl, customizable: updated.customizable, personalization: configuredMode(updated) };
   }
 
   private async vendorLines(orderId: string) {
@@ -581,11 +734,12 @@ export class ScalablePressService {
         const design = i.designId ? designs.get(i.designId) : undefined;
         return {
           item: i,
+          ...savedPrint(link?.printSpec),
           productName: p.parent.name,
           vendorProductId: link?.vendorProductId ?? '',
           color: mappedColor || p.color || '',
           size: mappedSize || p.size || '',
-          printFileUrl: design?.printFileUrl ?? link?.printFileUrl ?? null,
+          printFileUrl: i.designId ? design?.printFileUrl ?? null : link?.printFileUrl ?? null,
           quantity: i.quantity - i.returnedQuantity,
         };
       })
@@ -658,6 +812,8 @@ export class ScalablePressService {
       throw new DomainError(409, `Add a print file on the Scalable Press products page first: ${noArt.join(', ')}`);
     }
 
+    const choice = samePrint(lines);
+    const artwork = singlePrintFile(lines);
     const address = {
       name: order.shipRecipientName,
       address1: order.shipAddressLine1,
@@ -672,6 +828,7 @@ export class ScalablePressService {
     const requestSnapshot: Record<string, unknown> = {
       address,
       shipMethod,
+      ...choice,
       lines: lines.map((l) => ({
         productId: l.vendorProductId,
         color: l.color,
@@ -682,19 +839,14 @@ export class ScalablePressService {
     };
 
     try {
-      const firstArt = lines[0].printFileUrl!;
       const design = await client.createDesign({
-        type: 'dtg',
-        sides: {
-          front: {
-            artwork: firstArt,
-            ...SCALABLE_PRESS_DTG_FRONT_LAYOUT,
-          },
-        },
+        type: choice.printMethod,
+        sides: { front: { artwork, ...layoutFor(choice) } },
       });
-
+      const mode = conn.testMode ? 'test' : 'live';
+      if (!design.designId || design.mode !== mode) throw new DomainError(409, 'Check the supplier design and mode');
       const quote = await client.createQuote({
-        type: 'dtg',
+        type: choice.printMethod,
         designId: design.designId,
         products: lines.map((l) => ({
           id: l.vendorProductId,
@@ -703,11 +855,11 @@ export class ScalablePressService {
           quantity: l.quantity,
         })),
         address,
-        features: { shipping: SP_SHIP_FEATURE[shipMethod] },
+        features: shipMethod === 'SUPPLIER_DEFAULT' ? undefined : { shipping: SP_SHIP_FEATURE[shipMethod] },
       });
 
-      if (!quote.orderToken) {
-        throw new ScalablePressApiError(409, 'Scalable Press quote did not return an orderToken; check address and product availability', quote);
+      if (!quote.orderToken || quote.mode !== mode || quote.issues?.length || quote.orderIssues?.length) {
+        throw new ScalablePressApiError(409, 'Scalable Press could not confirm the design, shipping or order token', quote);
       }
 
       const res = await client.placeOrder(quote.orderToken);

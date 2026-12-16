@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { keyUnder, type ObjectStorage } from '../src/storage/object-storage';
+import { MemoryStorage, png } from './support/design-images';
 import { harness } from './support/harness';
 
 /**
@@ -10,38 +10,6 @@ import { harness } from './support/harness';
  * preview, saves a design, carts it, checks out; the design's print file is
  * what Gooten receives. Gooten is scripted (no network).
  */
-class MemoryStorage implements ObjectStorage {
-  readonly provider = 'memory';
-  readonly objects = new Map<string, Buffer>();
-  async put(key: string, body: Buffer) {
-    this.objects.set(key, body);
-    return `https://img.test.local/${key}`;
-  }
-  async delete(keys: string[]) {
-    for (const k of keys) this.objects.delete(k);
-  }
-  keyOf(url: string) {
-    return keyUnder(url, 'https://img.test.local');
-  }
-  urlFor(key: string) {
-    return `https://img.test.local/${key}`;
-  }
-  async get(key: string) {
-    return this.objects.get(key) ?? null;
-  }
-}
-
-/** The smallest buffer image-size reads as a PNG of this size. */
-function png(width: number, height: number): Buffer {
-  const ihdr = Buffer.alloc(25);
-  ihdr.writeUInt32BE(13, 0);
-  ihdr.write('IHDR', 4, 'ascii');
-  ihdr.writeUInt32BE(width, 8);
-  ihdr.writeUInt32BE(height, 12);
-  ihdr.set([8, 6, 0, 0, 0], 16);
-  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), ihdr]);
-}
-
 const storage = new MemoryStorage();
 const { app, prisma, fixtures, container } = harness({ storage });
 
