@@ -11,6 +11,7 @@ import {
   ScalablePressSubmitSchema,
   type SpCatalogShow,
 } from './scalablepress.service';
+import { ScalablePressUnitQuoteSchema } from './scalablepress.unit-quote';
 
 /**
  * Admin › Vendors › Scalable Press. Catalog staff browse Scalable Press's catalog
@@ -42,10 +43,38 @@ export function scalablePressRoutes(c: Container): Router {
     if (show !== undefined && !(SP_CATALOG_SHOW as readonly string[]).includes(show)) {
       throw new ValidationError({ show: `must be one of ${SP_CATALOG_SHOW.join(', ')}` });
     }
-    res.json(ok(await svc.listCatalog(text(req.query.search), text(req.query.category), show as SpCatalogShow | undefined)));
+    const rawOffset = req.query.stockOffset;
+    let stockOffset: number | undefined;
+    if (rawOffset !== undefined) {
+      if (typeof rawOffset !== 'string' || !/^\d+$/.test(rawOffset) || !Number.isSafeInteger(Number(rawOffset))) {
+        throw new ValidationError({ stockOffset: 'must be a non-negative integer' });
+      }
+      stockOffset = Number(rawOffset);
+    }
+    const streaming = stockOffset !== undefined && req.query.stream === '1';
+    const stream = streaming ? {
+      stopped: () => res.destroyed,
+      emit: (progress: unknown) => res.write(JSON.stringify({ progress }) + '\n'),
+    } : undefined;
+    if (streaming) res.set({
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'private, no-store, no-transform',
+      'X-Accel-Buffering': 'no',
+    });
+    const catalog = await svc.listCatalog(text(req.query.search), text(req.query.category), show as SpCatalogShow | undefined, stockOffset, stream);
+    if (res.destroyed) return;
+    if (streaming) res.end(JSON.stringify(ok(catalog)) + '\n');
+    else res.json(ok(catalog));
   });
   r.get('/vendors/scalablepress/catalog/:productId', ...staff, async (req, res) => {
     res.json(ok(await svc.catalogProduct(productId(req.params.productId))));
+  });
+  r.post('/vendors/scalablepress/catalog/:productId/import-readiness', ...staff, async (req, res) => {
+    res.json(ok(await svc.catalogImportReadiness(productId(req.params.productId))));
+  });
+  r.post('/vendors/scalablepress/catalog/:productId/unit-quote', ...staff, async (req, res) => {
+    const input = parseBody(ScalablePressUnitQuoteSchema, req.body);
+    res.json(ok(await svc.quoteVariant(productId(req.params.productId), input)));
   });
   r.post('/vendors/scalablepress/catalog/:productId/import', ...staff, async (req, res) => {
     const id = productId(req.params.productId);

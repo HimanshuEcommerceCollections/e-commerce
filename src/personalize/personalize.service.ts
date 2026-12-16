@@ -5,6 +5,7 @@ import { requiredUuid, ValidationError } from '../common/validation';
 import type { Db } from '../db';
 import type { ImageUploadService } from '../product/image-upload.service';
 import type { GootenService, PrintSpec } from '../vendor/gooten/gooten.service';
+import { assertDesignMode, designMode } from './design-mode';
 
 /**
  * Print-on-demand personalization: a shopper uploads artwork for a vendor
@@ -81,8 +82,14 @@ export async function assertDesignFits(db: Db, designId: string, product: { pare
   if (!design || design.parentProductId !== product.parentId) {
     throw new ValidationError({ designId: 'This design is not for this product' });
   }
-  const link = await db.vendorProductLink.findUnique({ where: { parentProductId: product.parentId }, select: { customizable: true } });
+  const link = await db.vendorProductLink.findUnique({
+    where: { parentProductId: product.parentId }, select: { customizable: true, vendor: true, printSpec: true },
+  });
   if (!link?.customizable) throw new ValidationError({ designId: 'This product can no longer be personalized' });
+  if (link.vendor === 'SCALABLE_PRESS') {
+    if (!link.printSpec) throw new ValidationError({ designId: 'This product has no print area' });
+    assertDesignMode(designMode(link.printSpec), design.placement);
+  }
   return design;
 }
 
@@ -120,6 +127,7 @@ export class PersonalizeService {
       enabled: true as const,
       parentProductId,
       vendor: link.vendor,
+      ...(link.vendor === 'SCALABLE_PRESS' ? { mode: designMode(spec) } : {}),
       /** No standard artwork: the shopper must add their own design to buy it. */
       requiresDesign: !link.printFileUrl,
       uploadsEnabled: this.images.enabled,
@@ -145,6 +153,7 @@ export class PersonalizeService {
     const spec = link?.printSpec as PrintSpec | null | undefined;
     if (!link?.customizable || !spec) throw new DomainError(409, 'This product cannot be personalized');
 
+    if (link.vendor === 'SCALABLE_PRESS') assertDesignMode(designMode(spec), input.placement);
     const print = await this.ownUpload(input.printFileUrl, 'printFileUrl');
     const preview = await this.ownUpload(input.previewUrl, 'previewUrl');
     if (print.contentType !== 'image/png') throw new ValidationError({ printFileUrl: 'must be a PNG' });
