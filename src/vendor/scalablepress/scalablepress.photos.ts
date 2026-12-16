@@ -67,7 +67,12 @@ export async function storePhotos(
   const stored = new Map<string, string>();
   async function copy() {
     for (let url = queue.shift(); url; url = queue.shift()) {
-      stored.set(url, (await uploads.storeFromUrl(url, staffId)).url);
+      try {
+        stored.set(url, (await uploads.storeFromUrl(url, staffId)).url);
+      } catch {
+        // Preserve this verified source URL and continue copying the remaining colors.
+        continue;
+      }
     }
   }
   await Promise.all(Array.from({ length: Math.min(4, queue.length) }, copy));

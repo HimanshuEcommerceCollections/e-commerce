@@ -73,12 +73,15 @@ it('copies each replacement photo once across sizes and passes its URL to the st
   expect(imageUrls(images)).toEqual(variants[0].imageUrls);
 });
 
-it('uses the verified URL when storage is disabled and propagates failures when enabled', async () => {
+it('keeps the verified URL when storage is disabled or a copy fails and still copies other colors', async () => {
   const url = productPhotos(canvas)('red')[0];
   const variants = [{ imageUrls: [url] }];
   const copy = vi.fn().mockRejectedValue(new Error('copy failed'));
   await storePhotos(variants, { enabled: false, storeFromUrl: copy }, 'admin');
   expect(copy).not.toHaveBeenCalled();
   expect(variants[0].imageUrls).toEqual([url]);
-  await expect(storePhotos(variants, { enabled: true, storeFromUrl: copy }, 'admin')).rejects.toThrow('copy failed');
+  variants.push({ imageUrls: productPhotos(canvas)('dark grey heather') });
+  copy.mockRejectedValueOnce(new Error('copy failed')).mockResolvedValueOnce({ url: 'https://store.test/grey.jpg' });
+  await storePhotos(variants, { enabled: true, storeFromUrl: copy }, 'admin');
+  expect(variants.map(v => v.imageUrls)).toEqual([[url], ['https://store.test/grey.jpg']]);
 });
