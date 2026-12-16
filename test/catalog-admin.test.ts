@@ -134,6 +134,26 @@ describe('admin products', () => {
     expect(twin.body.data.id).not.toBe(parentId);
   });
 
+  it('links the admin row and drawer to a live SKU only, preferring stock and falling back to the SKU ID', async () => {
+    const created = await as(catalog).post('/api/admin/products', newProduct({ name: `Store link ${run}` }));
+    const { id, variants, code } = created.body.data;
+    const [first, second] = variants;
+    const slug = `live-${run.toLowerCase()}`;
+    const paths = async () => {
+      const list = await as(catalog).get(`/api/admin/products?search=${code}`);
+      const detail = await as(catalog).get(`/api/admin/products/${id}`);
+      return [list.body.data.content[0].storefrontSlug, detail.body.data.storefrontSlug];
+    };
+    expect(await paths()).toEqual([null, null]);
+    await prisma.product.update({ where: { id: first.id }, data: { status: 'ACTIVE', urlSlug: null, stockQuantity: 0 } });
+    expect(await paths()).toEqual([first.id, first.id]);
+    await prisma.product.update({ where: { id: second.id }, data: { status: 'ACTIVE', urlSlug: slug } });
+    expect(await paths()).toEqual([slug, slug]);
+    expect((await request(app).get(`/api/products/slug/${slug}`)).body.data.id).toBe(second.id);
+    await prisma.product.updateMany({ where: { parentId: id }, data: { status: 'INACTIVE' } });
+    expect(await paths()).toEqual([null, null]);
+  });
+
   it('rejects invalid products without creating anything', async () => {
     const before = await prisma.parentProduct.count();
     const mrpBelow = await as(catalog).post(
