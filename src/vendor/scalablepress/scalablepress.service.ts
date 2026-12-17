@@ -13,8 +13,8 @@ import { productPhotos, storePhotos } from './scalablepress.photos';
 import { checkActivation, checkActiveProducts } from './scalablepress.activation';
 import { ourSku } from './scalablepress.sku';
 import { Personalization } from '../../personalize/design-mode';
-import { choosePrint, methodsFor, layoutFor, printFields, samePrint, savedPrint } from './print-method';
-import { configuredMode, frontPrintLayout, frontPrintSpec, singlePrintFile } from './scalablepress.personalization';
+import { choosePrint, Ink, methodsFor, layoutFor, printFields, samePrint, savedPrint } from './print-method';
+import { configuredMode, frontPrintLayout, customerPrintSpec, singlePrintFile } from './scalablepress.personalization';
 import {
   ScalablePressApiError,
   ScalablePressClient,
@@ -73,6 +73,7 @@ export const ScalablePressImportSchema = z.object({
 });
 
 export const ScalablePressLinkUpdateSchema = z.object({
+  screenQuote: ScalablePressQuotedPriceSchema.extend({ ink: Ink, shipping: z.number().positive() }).optional(),
   printFileUrl: optionalString({ max: 2048 }),
   customizable: z.boolean().optional(),
   personalization: Personalization.optional(),
@@ -446,7 +447,7 @@ export class ScalablePressService {
       available: p.available ?? true,
       stockChecked: stock !== null,
       printMethods: methodsFor(p),
-      printLayout: p.properties?.dtg === true ? frontPrintLayout : null,
+      printLayout: p.properties?.dtg || p.properties?.screenprint ? frontPrintLayout : null,
       uploadsEnabled: this.imageUploads.enabled,
       importedParentId: link?.parentProductId ?? null,
       variants: variants.map((v) => ({
@@ -533,14 +534,11 @@ export class ScalablePressService {
 
     const { product: p, items } = await this.productAndItems(productId);
     const choice = choosePrint(p, input);
-    const fixed = choice.printMethod !== 'dtg';
-    if (fixed && input.personalization !== 'OFF') {
-      throw new ValidationError({ personalization: 'Screen print and poster require fixed artwork' });
-    }
-    if (fixed && (!input.quotedPrices || input.quotedPrices.some(price => price.shipping === undefined))) {
+    const requiresQuote = choice.printMethod !== 'dtg';
+    if (requiresQuote && (!input.quotedPrices || input.quotedPrices.some(price => price.shipping === undefined))) {
       throw new ValidationError({ quotedPrices: 'Refresh prices for this print method before import' });
     }
-    const printSpec = fixed ? choice : frontPrintSpec(productId, input.personalization, p.properties?.dtg);
+    const printSpec = customerPrintSpec(productId, input.personalization, choice);
     const all = flattenItems(p, items);
     const wanted = input.skus ? new Set(input.skus) : null;
     const chosen = wanted ? all.filter((v) => wanted.has(v.sku)) : all;
@@ -553,7 +551,10 @@ export class ScalablePressService {
 
     const markup = input.markupPercent ?? new Prisma.Decimal(50);
     const printFileUrl = url(input.printFileUrl, 'printFileUrl');
-    if (fixed) {
+    if (choice.printMethod === 'screenprint' && input.personalization !== 'OFF' && printFileUrl) {
+      throw new ValidationError({ printFileUrl: 'Remove the fixed file for customer screen prints' });
+    }
+    if (requiresQuote) {
       const { conn, client } = await this.connect();
       const stock = await this.supplierStock(productId, conn, client);
       if (!stock || chosen.some(v => (stock.get(stockKey(v.color, v.size)) ?? 0) <= 0)) {
@@ -596,7 +597,7 @@ export class ScalablePressService {
       };
     });
 
-    const customizable = !fixed && !!printSpec;
+    const customizable = input.personalization !== 'OFF';
     if (input.status === 'ACTIVE') {
       checkActivation({ printFileUrl, customizable, printSpec }, this.imageUploads.enabled, variants);
       if (!input.quotedPrices) throw new ValidationError({ quotedPrices: 'Refresh supplier quotes before activation.' });
@@ -679,7 +680,7 @@ export class ScalablePressService {
         customizable: l.customizable,
         personalization: configuredMode(l),
         ...savedPrint(l.printSpec),
-        printLayout: savedPrint(l.printSpec).printMethod === 'dtg' ? frontPrintLayout : null,
+        printLayout: savedPrint(l.printSpec).printMethod !== 'poster' ? frontPrintLayout : null,
         uploadsEnabled: this.imageUploads.enabled,
         vendorSkus: [...new Set(Object.values(l.skuMap as Record<string, string>))],
         importedBy: l.importedBy,
@@ -695,18 +696,31 @@ export class ScalablePressService {
     const current = configuredMode(link);
     const mode = input.personalization ?? (input.customizable === false ? 'OFF'
       : input.customizable && current === 'OFF' ? 'BOTH' : current);
-    if (savedPrint(link.printSpec).printMethod !== 'dtg' && mode !== 'OFF') {
-      throw new ValidationError({ personalization: 'Customer designs are available for front DTG only' });
+    const choice = savedPrint(link.printSpec);
+    if (choice.printMethod === 'screenprint' && mode !== 'OFF' && (input.printFileUrl ?? link.printFileUrl)?.trim()) {
+      throw new ValidationError({ printFileUrl: 'Clear fixed artwork in Scalable Press settings before enabling customer screen prints' });
     }
-    const changesMode = mode !== current || (mode === 'OFF' && link.customizable);
-    const dtg = changesMode && mode !== 'OFF'
-      ? (await this.productAndItems(link.vendorProductId)).product.properties?.dtg : undefined;
+    const changesMode = mode !== current || (mode === 'OFF' && link.customizable) || !!input.screenQuote;
+    if (input.screenQuote) {
+      if (mode === 'OFF' || choice.printMethod !== 'screenprint') {
+        throw new ValidationError({ screenQuote: 'Choose customer screen printing before changing the ink' });
+      }
+      choice.ink = input.screenQuote.ink;
+      const { conn } = await this.connect();
+      this.unitQuotes.verify(conn, link.vendorProductId, input.screenQuote, undefined, choice);
+    }
+    if (changesMode && mode !== 'OFF') {
+      const { product } = await this.productAndItems(link.vendorProductId);
+      if (!methodsFor(product).includes(choice.printMethod)) {
+        throw new ValidationError({ personalization: 'The supplier has not confirmed the selected front print method' });
+      }
+    }
     return {
       where: { id: link.id, vendor: VENDOR, vendorProductId: link.vendorProductId },
       data: {
         printFileUrl: input.printFileUrl === undefined ? undefined : url(input.printFileUrl, 'printFileUrl') ?? null,
         customizable: changesMode ? mode !== 'OFF' : undefined,
-        printSpec: changesMode ? frontPrintSpec(link.vendorProductId, mode, dtg) ?? Prisma.DbNull : undefined,
+        printSpec: changesMode ? customerPrintSpec(link.vendorProductId, mode, choice) ?? Prisma.DbNull : undefined,
       },
     } satisfies Prisma.VendorProductLinkUpdateArgs;
   }
@@ -715,6 +729,24 @@ export class ScalablePressService {
     const change = await this.prepareLinkUpdate({ id }, input);
     const updated = await this.prisma.$transaction(async (tx) => {
       const link = await tx.vendorProductLink.update(change);
+      // A new ink invalidates the previous cost. Bind the replacement receipt
+      // to the only mapped draft SKU and never alter its selling price.
+      if (input.screenQuote) {
+        const receipt = input.screenQuote;
+        const variants = await tx.product.findMany({
+          where: { parentId: link.parentProductId, deleted: false }, select: { id: true, sku: true },
+        });
+        const variant = variants[0];
+        const mapped = link.skuMap as Record<string, string> | null;
+        if (variants.length !== 1 || mapped?.[variant.sku] !== receipt.sku) {
+          throw new ValidationError({ screenQuote: 'Quote the exact variant of a single-SKU draft' });
+        }
+        const result = await tx.product.updateMany({
+          where: { id: variant.id, status: 'DRAFT', deleted: false, supplierId: VENDOR, sku: variant.sku },
+          data: { cost: receipt.total },
+        });
+        if (!result.count) throw new DomainError(409, 'Only draft products can change ink');
+      }
       await checkActiveProducts(tx, [link.parentProductId], this.imageUploads.enabled);
       return link;
     });
@@ -745,14 +777,19 @@ export class ScalablePressService {
         const rawVendorSku = skuMap[p.sku] ?? '';
         const [mappedColor, mappedSize] = rawVendorSku.split('::');
         const design = i.designId ? designs.get(i.designId) : undefined;
+        const choice = savedPrint(link?.printSpec);
+        const matches = design && design.parentProductId === link?.parentProductId &&
+          (choice.printMethod !== 'screenprint' || (design.printFileUrl.endsWith('.eps') &&
+            (design.placement as { ink?: string })?.ink === choice.ink));
         return {
           item: i,
-          ...savedPrint(link?.printSpec),
+          ...choice,
           productName: p.parent.name,
           vendorProductId: link?.vendorProductId ?? '',
           color: mappedColor || p.color || '',
           size: mappedSize || p.size || '',
-          printFileUrl: i.designId ? design?.printFileUrl ?? null : link?.printFileUrl ?? null,
+          printFileUrl: i.designId ? (matches ? design.printFileUrl : null)
+            : choice.printMethod === 'screenprint' && link?.customizable ? null : link?.printFileUrl ?? null,
           quantity: i.quantity - i.returnedQuantity,
         };
       })

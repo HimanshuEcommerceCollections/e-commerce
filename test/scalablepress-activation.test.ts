@@ -6,7 +6,7 @@ import { harness } from './support/harness';
 
 const { container, fixtures, prisma } = harness();
 
-it('requires fixed artwork on screen prints and posters even when uploads are available', () => {
+it('does not treat method-only metadata as a configured customer design area', () => {
   const variant = { sku: 'blue', price: new Prisma.Decimal(30), cost: new Prisma.Decimal(20) };
   for (const printSpec of [{ printMethod: 'screenprint', ink: 'white' }, { printMethod: 'poster' }]) {
     const settings = { printSpec, customizable: true };

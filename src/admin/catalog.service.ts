@@ -212,7 +212,7 @@ export class CatalogAdminService {
         personalization: configuredMode(parent.vendorLink),
         hasDefault: !!parent.vendorLink.printFileUrl,
         ...savedPrint(parent.vendorLink.printSpec),
-        printLayout: savedPrint(parent.vendorLink.printSpec).printMethod === 'dtg' ? frontPrintLayout : null,
+        printLayout: savedPrint(parent.vendorLink.printSpec).printMethod !== 'poster' ? frontPrintLayout : null,
         uploadsEnabled: this.uploadsEnabled,
       } : undefined,
       shortDescription: parent.shortDescription,
