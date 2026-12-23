@@ -5,6 +5,7 @@ import { loadConfig } from './config';
 import { createContainer } from './container';
 import { createPrisma } from './db';
 import { startExpiryJob } from './order/expiry';
+import { startCjJob } from './vendor/cj/cj.job';
 
 const log = logger('server');
 
@@ -21,10 +22,12 @@ async function main() {
     log.info(`NexusCommerce API listening on port ${config.port} (payment provider: ${config.payment.provider})`);
   });
   const stopExpiry = startExpiryJob(container.expiry, config.order.expiryCheckIntervalMs);
+  const stopCj = startCjJob(container);
 
   const shutdown = (signal: string) => {
     log.info(`${signal} received — shutting down`);
     stopExpiry();
+    stopCj();
     server.close(() => {
       void prisma.$disconnect().finally(() => process.exit(0));
     });

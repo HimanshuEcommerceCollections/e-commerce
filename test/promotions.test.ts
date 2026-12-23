@@ -108,6 +108,7 @@ describe('cart and quote', () => {
 
   it('free shipping zeroes Standard only', async () => {
     const p = await product('10.00');
+    await prisma.product.update({ where: { id: p.id }, data: { shippingClass: 'EXPRESS' } });
     const res = await request(app)
       .post('/api/checkout/quote')
       .send({ items: [{ productId: p.id, quantity: 1 }], promoCode: code('SHIP') });

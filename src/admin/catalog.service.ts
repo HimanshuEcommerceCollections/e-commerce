@@ -18,6 +18,7 @@ import { TX } from '../db';
 import type { ImageCheckService } from '../product/image-check';
 import { ImportRow, keyOf, COLUMNS, IMAGE_COLUMNS } from '../product/importer/columns';
 import type { CatalogImportService } from '../product/importer/import.service';
+import { EXPRESS_CLASS, shipsExpress } from '../order/pricing';
 import { SLUG } from '../product/importer/slugs';
 import { attributesOf, primaryImageUrl } from '../product/product.mapper';
 import { savedPrint } from '../vendor/scalablepress/print-method';
@@ -55,6 +56,8 @@ export const ParentUpdateSchema = z.object({
   description: optionalString({ max: 10000 }),
   subcategoryId: optionalUuid(),
   featured: optionalBoolean(),
+  /** Offer Express at checkout: sets the shipping class of every SKU. */
+  expressShipping: optionalBoolean(),
   /** One bullet per entry. */
   keyFeatures: z.array(z.string().max(500, 'size must be between 0 and 500')).max(30).optional(),
 });
@@ -215,6 +218,7 @@ export class CatalogAdminService {
         printLayout: savedPrint(parent.vendorLink.printSpec).printMethod !== 'poster' ? frontPrintLayout : null,
         uploadsEnabled: this.uploadsEnabled,
       } : undefined,
+      expressShipping: parent.variants.length > 0 && parent.variants.every(shipsExpress),
       shortDescription: parent.shortDescription,
       description: parent.description,
       keyFeatures: features.length ? features : null,
@@ -324,6 +328,12 @@ export class CatalogAdminService {
       }
       if (input.status) {
         await tx.product.updateMany({ where: { parentId, deleted: false }, data: { status: input.status } });
+      }
+      if (input.expressShipping !== undefined) {
+        await tx.product.updateMany({
+          where: { parentId, deleted: false, ...(input.expressShipping ? {} : { shippingClass: { equals: EXPRESS_CLASS, mode: 'insensitive' } }) },
+          data: { shippingClass: input.expressShipping ? EXPRESS_CLASS : null },
+        });
       }
       await checkActiveProducts(tx, [parentId], this.uploadsEnabled);
     });

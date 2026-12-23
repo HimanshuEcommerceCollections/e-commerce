@@ -40,6 +40,7 @@ import {
 } from './routes';
 import { gootenRoutes } from './vendor/gooten/gooten.routes';
 import { scalablePressRoutes } from './vendor/scalablepress/scalablepress.routes';
+import { cjRoutes, cjWebhookRoutes } from './vendor/cj/cj.routes';
 import { personalizeRoutes } from './personalize/personalize.routes';
 import { integrationRoutes } from './integrations/integration.routes';
 import { adminSupplierRoutes, sellerDocumentRoutes, sellerOnboardingRoutes } from './supplier/supplier.routes';
@@ -70,6 +71,8 @@ export function createApp(c: Container): Express {
 
   // Registered before the JSON parser: signature checks need the raw bytes.
   if (c.stripeWebhook) app.use('/api/payments/stripe', stripeRoutes(c));
+
+  app.use('/api/webhooks/cj', cjWebhookRoutes(c));
 
   app.use(express.json({ limit: '1mb' }));
 
@@ -115,6 +118,7 @@ export function createApp(c: Container): Express {
   app.use('/api/admin', integrationRoutes(c));
   app.use('/api/admin', gootenRoutes(c));
   app.use('/api/admin', scalablePressRoutes(c));
+  app.use('/api/admin', cjRoutes(c));
   // Supplier documents first: per-route guards, other /api/seller paths fall through.
   app.use('/api/seller', sellerDocumentRoutes(c));
   app.use('/api/seller', sellerRoutes(c));
