@@ -56,6 +56,7 @@ TEST_DATABASE_URL=postgresql://... npm test   # or point the tests at an empty d
 | `src/payment/` | Gateway interface, manual and Stripe gateways, webhook store and service |
 | `src/seller/` | Seller portal: submissions, the review queue and seller stock |
 | `src/crm/` | CRM for the admin team: customers, the supplier pipeline, tickets, tasks, dashboard |
+| `src/vendor/` | Supplier adapters: Gooten, Scalable Press, CJdropshipping (`npm run cj:mock` runs a local stand-in for the CJ API) |
 | `prisma/` | Schema and migrations |
 | `test/` | Vitest integration tests against a real Postgres |
 | `postman/` | Postman collection, environment and a sample import file |

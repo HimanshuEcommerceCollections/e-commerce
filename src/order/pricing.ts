@@ -198,6 +198,14 @@ export function isFreeShipping(method: ShippingMethod, subtotal: Numeric, shippi
   return promoFree || (shipping.freeThreshold !== null && D(subtotal).gte(shipping.freeThreshold));
 }
 
+/**
+ * Express is offered per product, by its SKUs' shipping class: most of the
+ * catalog ships from suppliers who can't promise 1–2 days. An order gets it
+ * only when everything in it qualifies.
+ */
+export const EXPRESS_CLASS = 'EXPRESS';
+export const shipsExpress = (p: { shippingClass: string | null }) => p.shippingClass?.trim().toUpperCase() === EXPRESS_CLASS;
+
 /** Both methods priced for this subtotal (checkout quote). */
 export function shippingOptions(subtotal: Numeric, shipping: Config['shipping'], promoFree = false): ShippingOption[] {
   return (['STANDARD', 'EXPRESS'] as const).map((method) => {

@@ -77,7 +77,7 @@ import {
   restock,
   takeStock,
 } from './order.repository';
-import { priceLines, pricingRules, savings, type LineAmounts, type PricingRules } from './pricing';
+import { priceLines, pricingRules, savings, type LineAmounts, type PricingRules, shipsExpress } from './pricing';
 
 const log = logger('orders');
 
@@ -628,6 +628,9 @@ export class OrderService implements PaymentEventHandler {
         // Print on demand: the shopper's design must be for this product.
         const design = item.designId ? await assertDesignFits(tx, item.designId, product) : null;
         if (!design) await assertPlainAllowed(tx, product);
+        if (p.method === 'EXPRESS' && !shipsExpress(product)) {
+          throw new ValidationError({ shippingMethod: `${product.name} can't ship Express. Choose Standard shipping.` });
+        }
         // false: a concurrent buyer took the last units (or there never were enough).
         const taken = await takeStock(tx, product.id, item.quantity, {
           source: 'ORDER',

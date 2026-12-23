@@ -37,7 +37,7 @@ export function integrationRoutes(c: Container): Router {
   const svc = c.integrations;
   const actor = (req: express.Request) => currentUser(req).email;
   const slug = (v: string | string[] | undefined) => {
-    if (typeof v !== 'string' || !/^[a-z0-9-]{1,60}$/.test(v)) throw new ValidationError({ slug: 'invalid integration' });
+    if (typeof v !== 'string' || !/^[a-z0-9_-]{1,60}$/.test(v)) throw new ValidationError({ slug: 'invalid integration' });
     return v;
   };
 

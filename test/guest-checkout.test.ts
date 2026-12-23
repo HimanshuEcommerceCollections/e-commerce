@@ -20,7 +20,7 @@ async function taxedProduct(stock: number, price: string, taxRate: string) {
   const p = await fixtures.newActiveProduct(stock, price);
   return prisma.product.update({
     where: { id: p.id },
-    data: { taxRate: new Prisma.Decimal(taxRate), taxCode: 'STD', mrp: new Prisma.Decimal('30.00'), color: 'Black', size: 'M' },
+    data: { taxRate: new Prisma.Decimal(taxRate), taxCode: 'STD', mrp: new Prisma.Decimal('30.00'), color: 'Black', size: 'M', shippingClass: 'EXPRESS' },
   });
 }
 

@@ -91,7 +91,7 @@ describe('cart pricing', () => {
 
 describe('checkout quote', () => {
   it('prices both shipping methods; standard turns free at the threshold', async () => {
-    const p = await product(10, '12.00', { taxRate: new Prisma.Decimal('8.25'), mrp: new Prisma.Decimal('15.00') });
+    const p = await product(10, '12.00', { taxRate: new Prisma.Decimal('8.25'), mrp: new Prisma.Decimal('15.00'), shippingClass: 'EXPRESS' });
     const quote = async (quantity: number, shippingMethod?: string) =>
       (await request(app).post('/api/checkout/quote').send({ items: [{ productId: p.id, quantity }], shippingMethod })).body.data;
 
@@ -119,6 +119,39 @@ describe('checkout quote', () => {
     expect(express).toMatchObject({ shippingTotal: 9.99, grandTotal: 48.96 });
   });
 
+  it('offers Express only when every item in the cart ships Express', async () => {
+    const fast = await product(10, '12.00', { shippingClass: 'EXPRESS' });
+    const slow = await product(10, '12.00');
+    const quote = async (...ids: string[]) =>
+      (await request(app).post('/api/checkout/quote').send({ items: ids.map((productId) => ({ productId, quantity: 1 })), shippingMethod: 'EXPRESS' })).body.data;
+    const methods = (q: { shippingOptions: { method: string }[] }) => q.shippingOptions.map((o) => o.method);
+    const only = await quote(fast.id);
+    expect(only).toMatchObject({ shippingMethod: 'EXPRESS', shippingTotal: 9.99 });
+    expect(methods(only)).toEqual(['STANDARD', 'EXPRESS']);
+    const mixed = await quote(fast.id, slow.id);
+    expect(mixed).toMatchObject({ shippingMethod: 'STANDARD', shippingTotal: 5.99 });
+    expect(methods(mixed)).toEqual(['STANDARD']);
+
+    const token = await fixtures.registerUser();
+    await request(app).post('/api/cart/items').set(bearer(token)).send({ productId: slow.id, quantity: 1 });
+    const refused = await request(app).post('/api/orders').set(bearer(token)).set('Idempotency-Key', `key-${randomUUID()}`).send({
+      shippingAddress: { recipientName: 'Sam', addressLine1: '1 Main St', city: 'Austin', state: 'TX', postalCode: '73301' },
+      shippingMethod: 'EXPRESS',
+    });
+    expect(refused.status).toBe(400);
+    expect(refused.body.data.shippingMethod).toContain('Standard');
+    expect(await fixtures.stockOf(slow.id)).toBe(10);
+  });
+
+  it('staff switch Express on and off per product', async () => {
+    const p = await product(10, '12.00');
+    const staff = bearer(await fixtures.registerUser('ROLE_CATALOG'));
+    const set = (expressShipping: boolean) => request(app).patch(`/api/admin/products/${p.parentId}`).set(staff).send({ expressShipping });
+    expect((await set(true)).body.data.expressShipping).toBe(true);
+    expect((await prisma.product.findUniqueOrThrow({ where: { id: p.id } })).shippingClass).toBe('EXPRESS');
+    expect((await set(false)).body.data.expressShipping).toBe(false);
+  });
+
   it('a signed-in customer sending no lines gets the server cart quoted', async () => {
     const token = await fixtures.registerUser();
     const p = await product(10, '50.00');
@@ -133,7 +166,7 @@ describe('signed-in checkout', () => {
   it('takes an inline address, saves it, charges the chosen shipping and snapshots tax', async () => {
     const token = await fixtures.registerUser();
     const user = await prisma.user.findFirstOrThrow({ orderBy: { createdAt: 'desc' } });
-    const p = await product(4, '15.00', { taxRate: new Prisma.Decimal('10') });
+    const p = await product(4, '15.00', { taxRate: new Prisma.Decimal('10'), shippingClass: 'EXPRESS' });
     await request(app).post('/api/cart/items').set(bearer(token)).send({ productId: p.id, quantity: 2 });
 
     const res = await request(app)
