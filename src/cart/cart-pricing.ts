@@ -8,6 +8,7 @@ import {
   priceLines,
   savings,
   shippingOptions,
+  shipsExpress,
   taxIsEstimate,
   type OrderTotals,
   type PricingRules,
@@ -165,20 +166,25 @@ export function toCartResponse(
   };
 }
 
-/** `CheckoutQuote`: totals for one shipping method, plus both methods priced for this cart. */
+/** `CheckoutQuote`: totals for one shipping method, plus the methods this cart can use. Express falls back to Standard when it can't. */
 export function toCheckoutQuote(
   lines: CartLine[],
-  method: ShippingMethod,
+  requested: ShippingMethod,
   rules: PricingRules,
   currency: string,
   options: CartPricingOptions = {},
 ) {
+  const live = lines.filter((l) => isPurchasable(l.product));
+  const express = live.length > 0 && live.every((l) => shipsExpress(l.product));
+  const method = requested === 'EXPRESS' && !express ? 'STANDARD' : requested;
   const priced = priceCart(lines, rules, method, options);
   const { totals } = priced;
   return {
     currency,
     shippingMethod: method,
-    shippingOptions: shippingOptions(totals.subtotal, rules.shipping, priced.freeShipping).map((o) => ({ ...o, fee: money(o.fee) })),
+    shippingOptions: shippingOptions(totals.subtotal, rules.shipping, priced.freeShipping)
+      .filter((o) => express || o.method !== 'EXPRESS')
+      .map((o) => ({ ...o, fee: money(o.fee) })),
     freeShippingThreshold: freeThresholdOf(rules),
     subtotal: money(totals.subtotal),
     savings: money(priced.savings),
