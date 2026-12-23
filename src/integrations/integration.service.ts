@@ -215,7 +215,7 @@ export class IntegrationService {
     const secrets = this.checkSecrets(spec, (input.secrets ?? {}) as Record<string, string>);
     const baseUrl = checkUrl(input.baseUrl ?? spec.defaultBaseUrl);
     if (spec.baseUrlRequired && !baseUrl) throw new ValidationError({ baseUrl: 'must not be blank' });
-    const slug = input.slug ?? (spec.single ? spec.id.toLowerCase() : slugify(input.name));
+    const slug = input.slug ?? (spec.single ? slugify(spec.id) : slugify(input.name));
     if (await this.prisma.integration.findUnique({ where: { slug } })) {
       throw new ValidationError({ slug: `'${slug}' is already used by another integration` });
     }
@@ -315,6 +315,22 @@ export class IntegrationService {
   async resolve(provider: string): Promise<ResolvedIntegration | null> {
     const row = await this.prisma.integration.findFirst({ where: { provider, enabled: true }, orderBy: { createdAt: 'asc' } });
     return row ? this.resolveRow(row) : null;
+  }
+
+  /** Tokens an adapter stored for this integration; null when none, or sealed with another key. */
+  async readSession(id: string): Promise<Record<string, string> | null> {
+    const row = await this.prisma.integration.findUnique({ where: { id }, select: { session: true } });
+    if (!row?.session) return null;
+    try {
+      return this.box.open(row.session);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Raw SQL so a token refresh doesn't look like an admin's edit (updated_at). */
+  async writeSession(id: string, session: Record<string, string>) {
+    await this.prisma.$executeRaw`UPDATE integrations SET session = ${this.box.seal(session)} WHERE id = ${id}::uuid`;
   }
 
   async test(slug: string): Promise<ConnectionResult> {

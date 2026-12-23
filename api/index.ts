@@ -15,6 +15,7 @@ import { logger, setLogLevel } from '../src/common/logger';
 import { loadConfig } from '../src/config';
 import { createContainer } from '../src/container';
 import { createPrisma } from '../src/db';
+import { cjRound } from '../src/vendor/cj/cj.job';
 
 const log = logger('vercel');
 
@@ -75,6 +76,21 @@ app.get('/internal/cron/close-payouts', async (req, res) => {
   } catch (e) {
     log.error('Closing seller payouts failed', e);
     res.status(500).json({ success: false, message: 'Closing payouts failed' });
+  }
+});
+
+// Hourly: CJdropshipping order status, and stock/price of the products due.
+app.get('/internal/cron/cj-sync', async (req, res) => {
+  const secret = process.env.CRON_SECRET;
+  if (!secret || req.headers.authorization !== `Bearer ${secret}`) {
+    res.status(401).json({ success: false, message: 'Unauthorized' });
+    return;
+  }
+  try {
+    res.json({ success: true, ...(await cjRound(container, 45_000)) });
+  } catch (e) {
+    log.error('CJ sync failed', e);
+    res.status(500).json({ success: false, message: 'CJ sync failed' });
   }
 });
 

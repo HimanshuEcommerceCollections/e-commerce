@@ -13,6 +13,7 @@
     "start": "node dist/server.js",
     "migrate": "node dist/scripts/migrate.js",
     "migrate:dev": "tsx src/scripts/migrate.ts",
+    "cj:mock": "tsx scripts/cj-mock-server.ts",
     "seed:demo": "tsx src/scripts/seed-demo.ts",
     "seed:accounts": "tsx src/scripts/seed-accounts.ts",
     "demo:csv": "tsx src/scripts/demo-catalog-csv.ts",

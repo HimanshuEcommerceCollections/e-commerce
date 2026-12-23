@@ -55,6 +55,9 @@ import { IntegrationService } from './integrations/integration.service';
 import { SecretBox } from './integrations/secret-box';
 import { GootenService } from './vendor/gooten/gooten.service';
 import { ScalablePressService } from './vendor/scalablepress/scalablepress.service';
+import { CjOrderService } from './vendor/cj/cj.orders';
+import { CjService } from './vendor/cj/cj.service';
+import { CjWebhookService } from './vendor/cj/cj.webhook';
 import { PersonalizeService } from './personalize/personalize.service';
 import { SupplierOnboardingService } from './supplier/onboarding.service';
 import { SellerOrderService } from './seller/seller-orders.service';
@@ -148,6 +151,11 @@ export interface Container {
   gooten: GootenService;
   /** Scalable Press print-on-demand vendor: catalog import and order hand-off. */
   scalablePress: ScalablePressService;
+  /** CJdropshipping: US-stocked products, import and stock/price sync. */
+  cj: CjService;
+  /** Orders sent to CJ: creation, payment, status and tracking. */
+  cjOrders: CjOrderService;
+  cjWebhook: CjWebhookService;
   /** Print-on-demand personalization: shoppers' artwork, previews and designs. */
   personalize: PersonalizeService;
   /** Supplier onboarding: applications, screening, scorecard, documents, approval and suspension. */
@@ -199,6 +207,8 @@ export function createContainer(
   const scalablePress = new ScalablePressService(prisma, integrations, catalogAdmin, config.integrations.timeoutMs, config.order.currency, imageUploads);
   const audit = new AuditService(prisma);
   const adminOrders = new AdminOrderService(prisma, gateway, orders, shipping, mailer, config);
+  const cj = new CjService(prisma, integrations, catalogAdmin, config.integrations.timeoutMs, config.order.currency);
+  const cjOrders = new CjOrderService(prisma, cj, adminOrders);
   const adminReturns = new AdminReturnService(prisma, gateway, mailer, config);
   const sellerTickets = new SellerTicketService(prisma, mailer, config);
   const support = new SupportService(prisma, mailer, config);
@@ -265,6 +275,9 @@ export function createContainer(
     integrations,
     gooten,
     scalablePress,
+    cj,
+    cjOrders,
+    cjWebhook: new CjWebhookService(cj, cjOrders, webhookStore),
     personalize: new PersonalizeService(prisma, imageUploads, gooten),
     supplierOnboarding: new SupplierOnboardingService(prisma, mailer, auth, config, audit),
   };

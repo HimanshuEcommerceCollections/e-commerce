@@ -951,6 +951,8 @@ model Integration {
   settings  Json     @default("{}")
   /// AES-256-GCM sealed JSON {"NAME": "value"}. Never sent to clients.
   secrets   String?
+  /// Sealed tokens an adapter got with the secrets (CJ access/refresh token). Never sent to clients.
+  session   String?
   notes     String?  @db.VarChar(2000)
   createdBy String?  @map("created_by") @db.VarChar(255)
   updatedBy String?  @map("updated_by") @db.VarChar(255)
@@ -964,7 +966,7 @@ model VendorProductLink {
   id              String        @id @default(uuid()) @db.Uuid
   createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt       DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
-  /// GOOTEN
+  /// GOOTEN | SCALABLE_PRESS | CJ_DROPSHIPPING (one link per CJ product: uniq_vendor_product_links_cj, SQL only)
   vendor          String        @db.VarChar(20)
   vendorProductId String        @map("vendor_product_id") @db.VarChar(100)
   vendorName      String        @map("vendor_name") @db.VarChar(255)
@@ -980,6 +982,11 @@ model VendorProductLink {
   /// Print area for the designer and the vendor: {vendorSku, spaceId, width,
   /// height, dpi, mockupUrl, area: {x, y, w, h} as fractions of the mockup}.
   printSpec       Json?         @map("print_spec")
+  /// Stocked suppliers (CJ): shipping estimate, last computed prices, alerts.
+  syncState       Json?         @map("sync_state")
+  /// Last stock/price sync attempt; null = due now.
+  syncedAt        DateTime?     @map("synced_at") @db.Timestamptz(6)
+  syncError       String?       @map("sync_error") @db.VarChar(1000)
   parent          ParentProduct @relation(fields: [parentProductId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_vendor_product_links_parent")
 
   @@index([vendor, vendorProductId], map: "idx_vendor_product_links_vendor_product")
@@ -1023,16 +1030,21 @@ model VendorOrder {
   /// SUBMITTED | FAILED, then the vendor's own status once refreshed.
   status        String   @db.VarChar(60)
   testMode      Boolean  @map("test_mode")
-  shipMethod    String   @map("ship_method") @db.VarChar(20)
+  shipMethod    String   @map("ship_method") @db.VarChar(100)
   /// The request sent (billing key removed) and the vendor's last answer.
   request       Json     @default("{}")
   response      Json?
   error         String?  @db.VarChar(2000)
   submittedBy   String?  @map("submitted_by") @db.VarChar(255)
+  /// Supplier payment IDs, amounts and tracking (CJ).
+  vendorData    Json?    @map("vendor_data")
+  syncedAt      DateTime? @map("synced_at") @db.Timestamptz(6)
   order         Order    @relation(fields: [orderId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "fk_vendor_orders_order")
 
   @@index([orderId], map: "idx_vendor_orders_order")
   @@index([vendor, createdAt], map: "idx_vendor_orders_vendor_created")
+  /// One live CJ submission per order and mode: uniq_vendor_orders_cj_live (SQL only).
+  @@index([vendor, vendorOrderId], map: "idx_vendor_orders_vendor_order_id")
   @@map("vendor_orders")
 }
 
