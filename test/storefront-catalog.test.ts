@@ -123,14 +123,15 @@ describe('taxonomy', () => {
     const res = await request(app).get('/api/categories/tree');
     expect(res.status).toBe(200);
     const seeded = res.body.data.filter((d: { code: string | null }) =>
-      ['CL', 'EL', 'HK', 'GR', 'BP', 'BS', 'TK', 'SF', 'LS'].includes(d.code ?? ''),
+      ['CL', 'FW', 'EL', 'HK', 'GR', 'BP', 'BS', 'TK', 'SF', 'LS'].includes(d.code ?? ''),
     );
     expect(seeded.map((d: { slug: string }) => d.slug)).toEqual([
-      'clothing', 'electronics', 'home-kitchen', 'grocery', 'beauty',
+      'clothing', 'footwear', 'electronics', 'home-kitchen', 'grocery', 'beauty',
       'books-stationery', 'toys-kids', 'sports-fitness', 'lifestyle',
     ]);
     const clothing = seeded[0];
     expect(clothing.subcategories.map((s: { slug: string }) => s.slug)).toEqual(['clothing-women', 'clothing-men', 'clothing-unisex']);
+    expect(seeded[1].subcategories.map((s: { slug: string }) => s.slug)).toEqual(['footwear-women', 'footwear-men', 'footwear-unisex']);
     expect(clothing.productCount).toBeGreaterThanOrEqual(1);
     const men = clothing.subcategories[1];
     expect(men.productTypes).toContainEqual({ name: productType, productCount: 1 });
