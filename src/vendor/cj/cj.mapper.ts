@@ -18,7 +18,7 @@ export const CJ_TARGETS = [
     sections: ['home-kitchen-kitchen', 'home-kitchen-home'],
   },
   { id: 'BEAUTY', label: 'Beauty & Personal Care', match: /^Health, Beauty/i, sections: ['beauty-beauty', 'beauty-personal-care'] },
-  { id: 'PET_CARE', label: 'Pet Care', match: /^Pet Supplies>/i, sections: ['pet-care'] },
+  { id: 'PET_CARE', label: 'Pet Care', match: /^Pet Supplies>/i, sections: ['pet-care-dogs', 'pet-care-cats', 'pet-care-other'] },
 ] as const;
 export type CjTarget = (typeof CJ_TARGETS)[number]['id'];
 export const CJ_TARGET_IDS = CJ_TARGETS.map((t) => t.id) as [CjTarget, ...CjTarget[]];
