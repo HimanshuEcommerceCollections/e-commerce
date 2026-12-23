@@ -13,12 +13,14 @@ import { CjApiError, CjClient } from './cj.client';
 import {
   CJ_TARGET_IDS,
   CJ_TARGETS,
+  groupByWarehouse,
   priceOf,
   toCategories,
   toListings,
   toProduct,
   toShipOptions,
   toUsStock,
+  toUsWarehouses,
   type CjCategory,
   type CjProduct,
   type CjShipOption,
@@ -32,6 +34,8 @@ const CATEGORY_CACHE_MS = 6 * 60 * 60 * 1000;
 const PRODUCT_CACHE_MS = 5 * 60 * 1000;
 const CACHE_LIMIT = 200;
 const MAX_VARIANTS = 100;
+/** Shipping changes rarely, and asking costs API points: not at every sync. */
+const QUOTE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const SYNC_ACTOR = 'SYSTEM:cj-sync';
 /** CJ order states in which CJ has taken the units out of its own stock count. */
 export const CJ_PAID_STATUSES = ['PENDING', 'PROCESSING', 'UNSHIPPED', 'SHIPPED', 'DELIVERED'];
@@ -75,6 +79,7 @@ interface SyncState {
   shipping: number;
   shippingMethod: string;
   shippingDays: string | null;
+  quotedAt?: string;
   includeShipping: boolean;
   /** Prices we computed, per SKU: a different current price was set by staff. */
   prices: Record<string, string>;
@@ -102,6 +107,8 @@ interface Fetched {
   product: CjProduct;
   stock: Map<string, CjStock> | null;
 }
+
+const heaviest = <T extends { weight: number | null }>(variants: T[]) => variants.reduce((a, b) => ((b.weight ?? 0) > (a.weight ?? 0) ? b : a));
 
 export class CjService {
   private categoryCache: { key: string; at: number; categories: CjCategory[] } | null = null;
@@ -314,6 +321,20 @@ export class CjService {
     );
   }
 
+  /**
+   * An order's lines as the parcels CJ can ship: one per warehouse. In one
+   * piece when CJ doesn't say where the stock is; CJ then decides.
+   */
+  async parcels<T extends { vid: string; pid: string; quantity: number }>({ client, settings }: CjConnected, lines: T[]): Promise<T[][]> {
+    if (lines.length < 2) return [lines];
+    const stock = new Map<string, Map<string, number>>();
+    for (const pid of new Set(lines.map((l) => l.pid))) {
+      const found = toUsWarehouses(await client.get('product/stock/getInventoryByPid', { pid }), settings.stockSource);
+      for (const [vid, units] of found) stock.set(vid, units);
+    }
+    return groupByWarehouse(lines, stock);
+  }
+
   async quote(pid: string, input: z.output<typeof CjQuoteSchema>) {
     const { client, settings } = await this.connect();
     const { product } = await this.product(client, pid);
@@ -352,8 +373,7 @@ export class CjService {
     if (without.length) throw new ValidationError({ vids: `no US stock: ${without.slice(0, 5).map((v) => v.name).join(', ')}` });
 
     // One quote, for the heaviest variant, stands for all: a call per variant would take minutes.
-    const heaviest = chosen.reduce((a, b) => ((b.weight ?? 0) > (a.weight ?? 0) ? b : a));
-    const [ship] = await this.freight(client, [{ vid: heaviest.vid, quantity: 1 }], settings.quoteZip);
+    const [ship] = await this.freight(client, [{ vid: heaviest(chosen).vid, quantity: 1 }], settings.quoteZip);
     if (!ship) throw new DomainError(409, `CJ offers no shipping for this product from its US warehouses to ${settings.quoteZip}`);
 
     const markup = input.markupPercent ?? new Prisma.Decimal(50);
@@ -403,6 +423,7 @@ export class CjService {
       shipping: ship.price,
       shippingMethod: ship.name,
       shippingDays: ship.days,
+      quotedAt: new Date().toISOString(),
       includeShipping: input.includeShipping,
       prices: Object.fromEntries(variants.map(({ v, price }) => [v.ourSku, price.toFixed(2)])),
       alerts: [],
@@ -577,12 +598,26 @@ export class CjService {
       shipping: old?.shipping ?? 0,
       shippingMethod: old?.shippingMethod ?? '',
       shippingDays: old?.shippingDays ?? null,
+      quotedAt: old?.quotedAt,
       includeShipping: old?.includeShipping ?? false,
       prices: { ...old?.prices },
       alerts: gone ? ['CJ no longer sells this product; its stock is set to 0'] : [],
       okAt: new Date().toISOString(),
     };
     const changes = { stock: 0, cost: 0, price: 0 };
+
+    const vids = new Set(Object.values(skuMap));
+    const stocked = gone ? [] : (fetched?.product.variants ?? []).filter((v) => vids.has(v.vid) && (fetched?.stock?.get(v.vid)?.[settings.stockSource] ?? 0) > 0);
+    if (stocked.length && Date.now() - Date.parse(old?.quotedAt ?? '1970-01-01') > QUOTE_MAX_AGE_MS) {
+      try {
+        const [ship] = await this.freight(client, [{ vid: heaviest(stocked).vid, quantity: 1 }], settings.quoteZip);
+        if (ship) Object.assign(state, { shipping: ship.price, shippingMethod: ship.name, shippingDays: ship.days, quotedAt: new Date().toISOString() });
+        else state.alerts.push(`CJ offers no shipping for this product to ${settings.quoteZip} now`);
+      } catch (err) {
+        // The last quote stands; the next sync asks again.
+        if (!(err instanceof CjApiError)) throw err;
+      }
+    }
 
     await this.prisma.$transaction(async (tx) => {
       // Locked in a fixed order: checkout takes the same rows.
@@ -642,7 +677,8 @@ export class CjService {
          AND o.status IN ('PENDING_PAYMENT', 'PAID', 'CONFIRMED')
          AND NOT EXISTS (SELECT 1 FROM vendor_orders v
                           WHERE v.order_id = o.id AND v.vendor = ${VENDOR} AND v.test_mode = false
-                            AND v.status = ANY(${CJ_PAID_STATUSES}))
+                            AND v.status = ANY(${CJ_PAID_STATUSES})
+                            AND v.request->'products' @> jsonb_build_array(jsonb_build_object('storeLineItemId', i.id::text)))
        GROUP BY i.product_id`;
     return new Map(rows.map((r) => [r.id, r.units]));
   }

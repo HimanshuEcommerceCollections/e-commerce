@@ -31,6 +31,7 @@ export class CjMock {
   accessToken = '';
   refreshToken = '';
   balance = 500;
+  baseShipping = 3.5;
   /** Shipping methods whose warehouse doesn't hold the goods. */
   readonly unstocked = new Set<string>();
   private seq = 0;
@@ -70,10 +71,11 @@ export class CjMock {
     return { accessToken: this.accessToken, accessTokenExpiryDate: later, refreshToken: this.refreshToken, refreshTokenExpiryDate: later };
   }
 
-  private inventory(v: MockVariant) {
+  /** Every product lies in a US warehouse of its own; the first digit of the product decides. */
+  private inventory(v: MockVariant, p: MockProduct) {
     const f = v.usFactory ?? 0;
     return [
-      { countryCode: 'US', totalInventory: v.us + (v.us ? f : 0), cjInventory: v.us, factoryInventory: v.us ? f : 0, verifiedWarehouse: '1' },
+      { countryCode: 'US', totalInventory: v.us + (v.us ? f : 0), cjInventory: v.us, factoryInventory: v.us ? f : 0, verifiedWarehouse: '1', stock: [{ stockId: `wh-${p.pid}`, inventory: v.us, factoryInventory: v.us ? f : 0 }] },
       { countryCode: 'CN', totalInventory: v.cn, cjInventory: 0, factoryInventory: v.cn, verifiedWarehouse: '2' },
     ];
   }
@@ -134,11 +136,11 @@ export class CjMock {
     }
     if (path === 'product/stock/getInventoryByPid') {
       if (!product) return bad(1602001, 'Product not found');
-      return good({ inventories: [], variantInventories: product.variants.map((v) => ({ vid: v.vid, inventory: this.inventory(v) })) });
+      return good({ inventories: [], variantInventories: product.variants.map((v) => ({ vid: v.vid, inventory: this.inventory(v, product) })) });
     }
     if (path === 'logistic/freightCalculate') {
       const grams = body.products.reduce((n: number, l: any) => n + l.quantity * (this.variant(l.vid)?.weight ?? 0), 0);
-      const base = 3.5 + grams / 400;
+      const base = this.baseShipping + grams / 400;
       const option = (logisticName: string, price: number, logisticAging: string) => ({ logisticName, logisticAging, logisticPrice: Number(price.toFixed(2)), logisticPriceCn: 0, totalPostageFee: Number(price.toFixed(2)) });
       return good([option('Mock FedEx 2Day', base + 9, '2-3'), option('Mock USPS+', base, '2-5')]);
     }
@@ -161,7 +163,8 @@ export class CjMock {
     if (path === 'shopping/order/addCartConfirm') {
       const o = find(body.cjOrderIdList[0])!;
       if (o.status !== 'IN_CART') return good({ result: 3, shipmentsId: '' });
-      if (this.unstocked.has(o.body.logisticName)) {
+      const warehouses = new Set(o.body.products.map((l: any) => this.products.find((p) => p.variants.some((v) => v.vid === l.vid))?.pid));
+      if (warehouses.size > 1 || this.unstocked.has(o.body.logisticName)) {
         return good({ result: 2, shipmentsId: null, interceptOrders: [{ orderCode: o.id, interceptReason: [{ interceptReasonCode: 2, simpleTip: '(Arcadia Pod, US) Insufficient inventory.' }] }] });
       }
       o.status = 'UNPAID';

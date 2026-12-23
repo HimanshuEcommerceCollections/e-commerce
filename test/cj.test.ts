@@ -2,7 +2,7 @@ import { createHmac, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cjRound } from '../src/vendor/cj/cj.job';
-import { htmlToText, priceOf, toCategories, toListings, toProduct, toShipOptions, toUsStock } from '../src/vendor/cj/cj.mapper';
+import { groupByWarehouse, htmlToText, priceOf, toCategories, toListings, toProduct, toShipOptions, toUsStock } from '../src/vendor/cj/cj.mapper';
 import { parseCjJson } from '../src/vendor/cj/cj.client';
 import { validSignature } from '../src/vendor/cj/cj.webhook';
 import { Prisma } from '@prisma/client';
@@ -88,6 +88,16 @@ describe('CJ answers', () => {
     const price = (sellPrice: string) => toListings({ content: [{ productList: [{ id: '1', nameEn: 'x', sellPrice }] }] }).products[0].price;
     expect([price('2.86 -- 3.35'), price('6-8.49'), price('3.05')]).toEqual(['2.86 – 3.35', '6 – 8.49', '3.05']);
   });
+  it('groups lines by the warehouse that holds them', () => {
+    const line = (vid: string, quantity = 1) => ({ vid, quantity });
+    const stock = new Map([['a', new Map([['east', 5]])], ['b', new Map([['west', 5], ['east', 1]])], ['c', new Map([['west', 5]])]]);
+    const of = (...lines: { vid: string; quantity: number }[]) => groupByWarehouse(lines, stock).map((g) => g.map((l) => l.vid).join(''));
+    expect(of(line('a'), line('b'))).toEqual(['ab']);
+    expect(of(line('a'), line('b', 2))).toEqual(['a', 'b']);
+    expect(of(line('a'), line('b'), line('c'))).toEqual(['ab', 'c']);
+    expect(of(line('b', 3), line('b', 3))).toEqual(['b', 'b']);
+    expect(of(line('a'), line('x'), line('y'))).toEqual(['a', 'xy']);
+  });
   it('finds the target departments in category names and orders shipping by price', () => {
     const cats = toCategories([{ categoryFirstName: 'Pet Supplies', categoryFirstList: [{ categorySecondName: 'Pet Toys', categorySecondList: [{ categoryId: '1', categoryName: 'Dog Toys' }] }] }]);
     expect(cats[0]).toMatchObject({ path: 'Pet Supplies › Pet Toys › Dog Toys', targets: ['PET_CARE'] });
@@ -146,7 +156,7 @@ describe('CJdropshipping integration', () => {
   });
 
   it('retries when CJ says it is too fast, but not when the quota is gone', async () => {
-    mock.script.push({ path: 'setting/get', answer: { status: 429, json: { code: 1600200, result: false, message: 'Too much request' } } });
+    mock.script.push({ path: 'setting/get', answer: { status: 429, json: { code: 1600200, result: false, message: 'Too much request', pointsInfo: { remaining: 0 } } } });
     expect((await as(catalog).get(`${BASE}/status`)).body.data.connection.ok).toBe(true);
     const n = count('setting/get');
     mock.script.push({ path: 'setting/get', answer: { status: 429, json: { code: 429, result: false, message: 'Insufficient points', pointsInfo: { remaining: 0 } } } });
@@ -233,6 +243,18 @@ describe('CJdropshipping integration', () => {
     expect((await skus()).map((s) => s.stockQuantity)).toEqual([7, 25]);
   });
 
+  it('asks for the shipping price again after a week, and prices the cost with it', async () => {
+    const quotes = count('logistic/freightCalculate');
+    mock.baseShipping = 4.5;
+    await as(catalog).post(`${BASE}/products/${linkId}/sync`);
+    expect(count('logistic/freightCalculate')).toBe(quotes);
+    const link = await prisma.vendorProductLink.findUniqueOrThrow({ where: { id: linkId } });
+    await prisma.vendorProductLink.update({ where: { id: linkId }, data: { syncState: { ...(link.syncState as object), quotedAt: '2026-01-01T00:00:00Z' } } });
+    await as(catalog).post(`${BASE}/products/${linkId}/sync`);
+    expect((await skus()).map((s) => [s.price.toFixed(2), s.cost?.toFixed(2)])).toEqual([['24.00', '18.10'], ['30.00', '18.10']]);
+    mock.baseShipping = 3.5;
+  });
+
   it('syncs what is due on schedule, and not when switched off', async () => {
     await prisma.vendorProductLink.updateMany({ where: { vendor: 'CJ_DROPSHIPPING' }, data: { syncedAt: null } });
     await settings({ syncHours: 'off' });
@@ -271,7 +293,9 @@ describe('CJdropshipping integration', () => {
   it('creates one sandbox order however often it is sent, then pays it by simulation', async () => {
     const order = await paidOrder();
     expect((await as(catalog).post(`${BASE}/orders/${order.id}/submit`)).status).toBe(403);
-    expect((await as(admin).get(`${BASE}/orders/${order.id}/shipping`)).body.data).toHaveLength(2);
+    const quoted = (await as(admin).get(`${BASE}/orders/${order.id}/shipping`)).body.data.parcels;
+    expect(quoted).toHaveLength(1);
+    expect(quoted[0].options).toHaveLength(2);
     const n = mock.orders.size;
     const all = await Promise.all([1, 2, 3].map(() => submit(order.id)));
     expect(all.map((r) => r.status).sort()).toEqual([201, 409, 409]);
@@ -280,7 +304,7 @@ describe('CJdropshipping integration', () => {
       orderNumber: `SANDBOX-${order.orderNumber}`, isSandbox: 1, payType: 3, fromCountryCode: 'US', shippingCountryCode: 'US', shippingZip: '97214',
       shippingProvince: 'OR', logisticName: 'Mock USPS+', products: [{ vid: mock.products[0].variants[0].vid, quantity: 2 }],
     });
-    const sent = all.find((r) => r.status === 201)!.body.data;
+    const sent = all.find((r) => r.status === 201)!.body.data[0];
     const paid = await as(admin).post(`${BASE}/submissions/${sent.id}/pay`);
     expect(paid.status, paid.text).toBe(200);
     expect(paid.body.data.status).toBe('PENDING');
@@ -297,12 +321,12 @@ describe('CJdropshipping integration', () => {
 
   it('moves an order off a method whose warehouse has no stock, and shows CJ’s reason when none has', async () => {
     mock.unstocked.add('Mock USPS+');
-    const sent = (await submit((await paidOrder(1)).id)).body.data;
+    const sent = (await submit((await paidOrder(1)).id)).body.data[0];
     expect(sent).toMatchObject({ shipMethod: 'Mock FedEx 2Day', orderAmount: expect.any(Number) });
     expect(sent.notes[0]).toContain('without stock');
     expect((await as(admin).post(`${BASE}/submissions/${sent.id}/pay`)).status).toBe(200);
     mock.unstocked.add('Mock FedEx 2Day');
-    const stuck = (await submit((await paidOrder(1)).id)).body.data;
+    const stuck = (await submit((await paidOrder(1)).id)).body.data[0];
     expect((await as(admin).post(`${BASE}/submissions/${stuck.id}/pay`)).body.message).toContain('Insufficient inventory');
     mock.unstocked.clear();
   });
@@ -325,7 +349,7 @@ describe('CJdropshipping integration', () => {
     expect((await submit(order.id)).status).toBe(502);
     const sent = await submit(order.id);
     expect(sent.status).toBe(201);
-    expect((await as(admin).post(`${BASE}/submissions/${sent.body.data.id}/cancel`)).body.data.status).toBe('CANCELLED');
+    expect((await as(admin).post(`${BASE}/submissions/${sent.body.data[0].id}/cancel`)).body.data.status).toBe('CANCELLED');
     expect((await submit(order.id)).status).toBe(201);
     expect(last('shopping/order/createOrderV2').body.orderNumber).toBe(`SANDBOX-${order.orderNumber}-R2`);
   });
@@ -343,7 +367,7 @@ describe('CJdropshipping integration', () => {
   it('pays live orders only when allowed, at the quoted amount, once', async () => {
     await settings({ testMode: false });
     const order = await paidOrder(1);
-    const sent = (await submit(order.id)).body.data;
+    const sent = (await submit(order.id)).body.data[0];
     const pay = () => as(admin).post(`${BASE}/submissions/${sent.id}/pay`);
     expect(last('shopping/order/createOrderV2').body).toMatchObject({ isSandbox: 0, orderNumber: order.orderNumber });
     expect((await pay()).body.message).toContain('turned off');
@@ -370,7 +394,7 @@ describe('CJdropshipping integration', () => {
     const mixed = await paidOrder(1, [{ price: '5.00', qty: 1 }]);
     const order = await paidOrder(1);
     for (const o of [mixed, order]) {
-      const sent = (await submit(o.id)).body.data;
+      const sent = (await submit(o.id)).body.data[0];
       Object.assign(mock.orders.get(o.orderNumber)!, { status: 'SHIPPED', track: `9400${o.orderNumber.slice(3)}` });
       await as(admin).post(`${BASE}/submissions/${sent.id}/refresh`);
     }
@@ -383,6 +407,50 @@ describe('CJdropshipping integration', () => {
     await prisma.vendorOrder.updateMany({ where: { orderId: order.id }, data: { syncedAt: null } });
     expect((await cjRound(container)).orders).toBeGreaterThanOrEqual(1);
     expect((await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).status).toBe('DELIVERED');
+  });
+
+  it('sends items from different warehouses as parcels, and ships the order once all have tracking', async () => {
+    // Live mode, set by the tests above. The gift box lies in another warehouse than the shoes.
+    const gift = await prisma.vendorProductLink.findFirstOrThrow({ where: { vendorProductId: pid(1), parent: { deleted: false } }, include: { parent: { include: { variants: true } } } });
+    const order = await paidOrder(1, [{ price: '9.00', qty: 1, product: gift.parent.variants[0] }]);
+    expect((await as(admin).get(`${BASE}/orders/${order.id}/shipping`)).body.data.parcels.map((p: any) => p.items.length)).toEqual([1, 1]);
+
+    // The second parcel is refused: the first stands, and only the second is sent again.
+    const n = mock.orders.size;
+    const create = 'shopping/order/createOrderV2';
+    const realHandle = mock.handle.bind(mock);
+    let refused = false;
+    mock.handle = (method, path, query, body, token) => {
+      if (path === create && body.orderNumber.endsWith('-P2') && !refused) {
+        refused = true;
+        return { status: 200, json: { code: 1603000, result: false, message: 'Order create fail' } };
+      }
+      return realHandle(method, path, query, body, token);
+    };
+    expect((await submit(order.id)).status).toBe(502);
+    const row = async () => (await as(admin).get(`${BASE}/orders`)).body.data.find((o: { orderId: string }) => o.orderId === order.id);
+    expect(await row()).toMatchObject({ unsent: true, submissions: [{ parcel: 1, status: 'CREATED' }] });
+    const again = await submit(order.id);
+    mock.handle = realHandle;
+    expect(again.body.data).toHaveLength(1);
+    expect(mock.orders.size).toBe(n + 2);
+    expect((await submit(order.id)).status).toBe(409);
+    const { unsent, submissions } = await row();
+    expect([unsent, submissions.map((x: any) => x.parcel)]).toEqual([false, [1, 2]]);
+    for (const x of submissions) expect((await as(admin).post(`${BASE}/submissions/${x.id}/pay`)).status).toBe(200);
+
+    const move = async (i: number, status: string) => {
+      const number = `${order.orderNumber}${i ? '-P2' : ''}`;
+      Object.assign(mock.orders.get(number)!, { status, track: `PARCEL${i}${order.orderNumber.slice(3)}` });
+      await as(admin).post(`${BASE}/submissions/${submissions[i].id}/refresh`);
+      return prisma.order.findUniqueOrThrow({ where: { id: order.id }, include: { shipments: true } });
+    };
+    expect((await move(0, 'SHIPPED')).status).toBe('PAID');
+    const shipped = await move(1, 'SHIPPED');
+    expect([shipped.status, shipped.shipments.length]).toEqual(['SHIPPED', 2]);
+    expect((await move(0, 'DELIVERED')).status).toBe('SHIPPED');
+    const done = await move(1, 'DELIVERED');
+    expect([done.status, done.shipments.length]).toEqual(['DELIVERED', 2]);
   });
 
   // ── Webhooks ──────────────────────────────────────────────────────────────
@@ -403,7 +471,7 @@ describe('CJdropshipping integration', () => {
     expect((await prisma.vendorProductLink.findUniqueOrThrow({ where: { id: linkId } })).syncedAt).not.toBeNull();
 
     const order = await paidOrder(1);
-    const sent = (await submit(order.id)).body.data;
+    const sent = (await submit(order.id)).body.data[0];
     const orderPush = (n: number, orderStatus: string) => push({ messageId: `o${n}-${run}`, type: 'ORDER', messageType: 'UPDATE', params: { cjOrderId: sent.vendorOrderId, orderStatus, trackNumber: orderStatus === 'SHIPPED' ? 'PUSHED1' : null } });
     await orderPush(1, 'SHIPPED');
     await orderPush(2, 'UNSHIPPED');

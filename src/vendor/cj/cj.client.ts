@@ -264,7 +264,7 @@ export class CjClient {
     }
 
     const reason = `${(json.message || `HTTP ${res.status}`).slice(0, 500)} (CJ code ${json.code ?? res.status})`;
-    if (code === CODE.QUOTA || code === CODE.NO_POINTS || (res.status === 429 && json.pointsInfo?.remaining === 0)) {
+    if (code === CODE.QUOTA || code === CODE.NO_POINTS || (code === 429 && json.pointsInfo?.remaining === 0)) {
       log.warn(`${method} ${path}: daily quota used up`);
       throw new CjApiError(`CJ's daily API quota is used up: ${reason}`, 'quota', code);
     }

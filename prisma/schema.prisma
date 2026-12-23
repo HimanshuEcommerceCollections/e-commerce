@@ -1036,6 +1036,8 @@ model VendorOrder {
   response      Json?
   error         String?  @db.VarChar(2000)
   submittedBy   String?  @map("submitted_by") @db.VarChar(255)
+  /// A CJ order ships from one warehouse, so a customer order may need several.
+  parcel        Int       @default(1)
   /// Supplier payment IDs, amounts and tracking (CJ).
   vendorData    Json?    @map("vendor_data")
   syncedAt      DateTime? @map("synced_at") @db.Timestamptz(6)
@@ -1043,7 +1045,7 @@ model VendorOrder {
 
   @@index([orderId], map: "idx_vendor_orders_order")
   @@index([vendor, createdAt], map: "idx_vendor_orders_vendor_created")
-  /// One live CJ submission per order and mode: uniq_vendor_orders_cj_live (SQL only).
+  /// One live CJ submission per order, mode and parcel: uniq_vendor_orders_cj_live (SQL only).
   @@index([vendor, vendorOrderId], map: "idx_vendor_orders_vendor_order_id")
   @@map("vendor_orders")
 }

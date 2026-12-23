@@ -190,6 +190,53 @@ export function toUsStock(data: unknown): Map<string, CjStock> | null {
   );
 }
 
+/** getInventoryByPid → US units per variant and warehouse: {vid: {warehouse: units}}. */
+export function toUsWarehouses(data: unknown, source: 'cj' | 'total'): Map<string, Map<string, number>> {
+  return new Map(
+    list((data as Raw | null)?.variantInventories).map((v) => {
+      const units = new Map<string, number>();
+      for (const i of list(v.inventory).filter((x) => str(x.countryCode).toUpperCase() === 'US')) {
+        for (const s of list(i.stock)) {
+          const n = (num(s.inventory) ?? 0) + (source === 'total' ? (num(s.factoryInventory) ?? 0) : 0);
+          if (str(s.stockId) && n > 0) units.set(str(s.stockId), (units.get(str(s.stockId)) ?? 0) + n);
+        }
+      }
+      return [str(v.vid), units] as const;
+    }),
+  );
+}
+
+/**
+ * Lines grouped so that one warehouse holds each group: as few groups as a
+ * greedy pick finds. Lines no warehouse holds stay together as the last group.
+ */
+export function groupByWarehouse<T extends { vid: string; quantity: number }>(lines: T[], stock: Map<string, Map<string, number>>): T[][] {
+  const groups: T[][] = [];
+  let left = [...lines];
+  while (left.length) {
+    const fits = new Map<string, T[]>();
+    for (const warehouse of new Set(left.flatMap((l) => [...(stock.get(l.vid)?.keys() ?? [])]))) {
+      // The same variant can be on two lines: together they must fit.
+      const used = new Map<string, number>();
+      const group = left.filter((l) => {
+        const total = (used.get(l.vid) ?? 0) + l.quantity;
+        if (total > (stock.get(l.vid)?.get(warehouse) ?? 0)) return false;
+        used.set(l.vid, total);
+        return true;
+      });
+      if (group.length) fits.set(warehouse, group);
+    }
+    const [best] = [...fits.values()].sort((a, b) => b.length - a.length);
+    if (!best) {
+      groups.push(left);
+      break;
+    }
+    groups.push(best);
+    left = left.filter((l) => !best.includes(l));
+  }
+  return groups;
+}
+
 export interface CjShipOption {
   name: string;
   price: number;

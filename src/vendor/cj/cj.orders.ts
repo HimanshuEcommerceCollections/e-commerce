@@ -1,4 +1,4 @@
-import { Prisma, type PrismaClient, type VendorOrder } from '@prisma/client';
+import { Prisma, type Order, type PrismaClient, type VendorOrder } from '@prisma/client';
 import { z } from 'zod';
 import type { Staff } from '../../admin/catalog.service';
 import type { AdminOrderService } from '../../admin/orders.service';
@@ -9,12 +9,13 @@ import { optionalString } from '../../common/validation';
 import { recordOrderEvent } from '../../order/order-events';
 import { CjApiError, type CjClient } from './cj.client';
 import { num, str } from './cj.mapper';
-import { VENDOR, type CjService } from './cj.service';
+import { VENDOR, type CjConnected, type CjService } from './cj.service';
 
 /**
- * Orders sent to CJ. vendor_orders.status holds, in order:
+ * Orders sent to CJ. An order whose items lie in several CJ warehouses becomes
+ * several CJ orders, its parcels (CjService.parcels). vendor_orders.status holds, in order:
  *
- *   SENDING  reserved here, being created at CJ (one per order and mode: a unique index)
+ *   SENDING  reserved here, being created at CJ (one per order, mode and parcel: a unique index)
  *   UNKNOWN  CJ gave no clear answer; sending again is safe, CJ returns the same
  *            order for the same orderNumber
  *   FAILED   CJ refused it
@@ -49,6 +50,21 @@ interface VendorData {
   notes?: string[];
 }
 type Raw = Record<string, unknown>;
+/** An order line as CJ is asked for it. */
+interface Line {
+  itemId: string;
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  pid: string;
+  vid: string;
+}
+
+/** As ManualShippingProvider stores it. */
+const trackingKey = (n: string) => n.replace(/\s+/g, '').toUpperCase().slice(0, 100);
+
+/** The order lines a CJ order holds. */
+const lineIds = (row: VendorOrder) => (((row.request as Raw).products as Raw[] | undefined) ?? []).map((p) => str(p.storeLineItemId));
 
 const COUNTRIES: Record<string, string> = { 'united states': 'US', 'united states of america': 'US', usa: 'US', 'u.s.': 'US', 'u.s.a.': 'US' };
 const interceptReasons = (d: Raw | null | undefined): string[] =>
@@ -80,6 +96,8 @@ export class CjOrderService {
       error: row.error,
       submittedBy: row.submittedBy,
       syncedAt: row.syncedAt,
+      parcel: row.parcel,
+      itemIds: lineIds(row),
       ...data,
     };
   }
@@ -89,7 +107,7 @@ export class CjOrderService {
     if (!order) throw new OrderNotFoundError(orderId);
     const products = await this.prisma.product.findMany({
       where: { id: { in: order.items.map((i) => i.productId) }, supplierId: VENDOR },
-      select: { id: true, sku: true, parent: { select: { vendorLink: { select: { vendor: true, skuMap: true } } } } },
+      select: { id: true, sku: true, parent: { select: { vendorLink: { select: { vendor: true, vendorProductId: true, skuMap: true } } } } },
     });
     const byId = new Map(products.map((p) => [p.id, p]));
     const wanted = order.items.filter((i) => i.quantity > i.returnedQuantity);
@@ -104,6 +122,7 @@ export class CjOrderService {
           quantity: i.quantity - i.returnedQuantity,
           unitPrice: Number(i.unitPrice),
           // The order line keeps the SKU it was bought under, also after the product is deleted.
+          pid: link?.vendorProductId ?? '',
           vid: link?.vendor === VENDOR ? ((link.skuMap as Record<string, string>)[i.sku] ?? '') : '',
         };
       });
@@ -126,11 +145,26 @@ export class CjOrderService {
     return found;
   }
 
-  /** CJ's shipping methods for exactly this order. */
+  /** The parcels still to send, each with CJ's shipping methods for it. */
   async shippingOptions(orderId: string) {
-    const { client, settings } = await this.cj.connect();
-    const { order, lines } = await this.sendable(orderId, settings.testMode);
-    return this.cj.freight(client, lines, order.shipPostalCode);
+    const c = await this.cj.connect();
+    const { order, lines } = await this.sendable(orderId, c.settings.testMode);
+    const { unsent } = await this.progress(orderId, c.settings.testMode, lines);
+    const parcels = [];
+    for (const parcel of unsent.length ? await this.cj.parcels(c, unsent) : []) {
+      parcels.push({ items: parcel.map((l) => l.name), options: await this.cj.freight(c.client, parcel, order.shipPostalCode) });
+    }
+    return { parcels };
+  }
+
+  /** What was sent for this order and which lines no CJ order holds yet. */
+  private async progress<T extends { itemId: string }>(orderId: string, testMode: boolean, lines: T[]) {
+    const live = await this.prisma.vendorOrder.findMany({
+      where: { orderId, vendor: VENDOR, testMode, status: { notIn: CLOSED } },
+      orderBy: { parcel: 'asc' },
+    });
+    const held = new Set(live.flatMap(lineIds));
+    return { live, unsent: lines.filter((l) => !held.has(l.itemId)) };
   }
 
   /** Orders holding CJ items, newest first. */
@@ -143,11 +177,12 @@ export class CjOrderService {
           orderBy: { createdAt: 'desc' },
           take: 100,
           include: {
-            items: { where: items.some, select: { productName: true, variantName: true, sku: true, quantity: true, imageUrl: true } },
+            items: { where: items.some, select: { id: true, productName: true, variantName: true, sku: true, quantity: true, imageUrl: true } },
             vendorOrders: { where: { vendor: VENDOR }, orderBy: { createdAt: 'desc' } },
           },
         })
       : [];
+    const testMode = (await this.cj.connection())?.settings.testMode ?? true;
     return orders.map((o) => ({
       orderId: o.id,
       orderNumber: o.orderNumber,
@@ -160,81 +195,132 @@ export class CjOrderService {
       recipient: o.shipRecipientName,
       shipTo: `${o.shipCity}, ${o.shipState} ${o.shipPostalCode}`,
       items: o.items,
-      submission: o.vendorOrders[0] ? this.view(o.vendorOrders[0]) : null,
-      attempts: o.vendorOrders.map((v) => this.view(v)),
+      ...this.submissions(o.vendorOrders, o.items.map((i) => i.id), testMode),
     }));
+  }
+
+  /**
+   * What staff see of an order: its open CJ orders by parcel, else the last
+   * attempt; and whether something is still to be sent in the current mode.
+   */
+  private submissions(rows: VendorOrder[], itemIds: string[], testMode: boolean) {
+    const open = rows.filter((r) => !CLOSED.includes(r.status));
+    const held = new Set(open.filter((r) => r.testMode === testMode && r.status !== 'UNKNOWN').flatMap(lineIds));
+    return {
+      submissions: (open.length ? open.sort((a, b) => Number(a.testMode) - Number(b.testMode) || a.parcel - b.parcel) : rows.slice(0, 1)).map((r) => this.view(r)),
+      unsent: itemIds.some((i) => !held.has(i)),
+    };
   }
 
   // ── Sending ───────────────────────────────────────────────────────────────
 
+  /** Sends what isn't at CJ yet: one CJ order per parcel. Each parcel stands alone if another fails. */
   async submit(orderId: string, shipMethod: string | undefined, staff: Staff) {
-    const { client, settings } = await this.cj.connect();
-    const { testMode } = settings;
+    const c = await this.cj.connect();
+    const { testMode } = c.settings;
     const { order, lines } = await this.sendable(orderId, testMode);
+    const { live, unsent } = await this.progress(orderId, testMode, lines);
 
-    const live = await this.prisma.vendorOrder.findFirst({ where: { orderId, vendor: VENDOR, testMode, status: { notIn: CLOSED } } });
-    const resumable = live && !live.vendorOrderId && (live.status === 'UNKNOWN' || (live.status === 'SENDING' && Date.now() - live.updatedAt.getTime() > STALE_MS));
-    if (live && !resumable) {
-      throw new DomainError(409, live.vendorOrderId ? `Order ${order.orderNumber} was already sent to CJ (${live.vendorOrderId})` : `Order ${order.orderNumber} is being sent to CJ`);
+    // No clear answer last time: the same request again, CJ returns the order if it did create it.
+    const again = live.filter((r) => !r.vendorOrderId && (r.status === 'UNKNOWN' || (r.status === 'SENDING' && Date.now() - r.updatedAt.getTime() > STALE_MS)));
+    if (!again.length && !unsent.length) {
+      const ids = live.map((r) => r.vendorOrderId).filter(Boolean).join(', ');
+      throw new DomainError(409, ids ? `Order ${order.orderNumber} was already sent to CJ (${ids})` : `Order ${order.orderNumber} is being sent to CJ`);
     }
 
-    let row: VendorOrder;
-    let request: Raw;
-    if (live) {
-      // Same request, same orderNumber: CJ returns the order if it did create it.
-      const claimed = await this.prisma.vendorOrder.updateMany({ where: { id: live.id, updatedAt: live.updatedAt }, data: { status: 'SENDING' } });
+    const rows: VendorOrder[] = [];
+    for (const r of again) {
+      const claimed = await this.prisma.vendorOrder.updateMany({ where: { id: r.id, updatedAt: r.updatedAt }, data: { status: 'SENDING' } });
       if (!claimed.count) throw new DomainError(409, `Order ${order.orderNumber} is being sent to CJ`);
-      row = live;
-      request = live.request as Raw;
-    } else {
-      const options = await this.cj.freight(client, lines, order.shipPostalCode);
-      const ship = shipMethod ? options.find((o) => o.name === shipMethod) : options[0];
-      if (!ship) {
-        throw new DomainError(409, `CJ doesn't offer ${shipMethod ?? 'shipping'} for this order (offered: ${options.map((o) => o.name).join(', ') || 'none'})`);
-      }
-      // CJ refuses a cancelled order's number, and a sandbox order must never answer for the live one.
-      const closed = await this.prisma.vendorOrder.count({ where: { orderId, vendor: VENDOR, testMode, vendorOrderId: { not: null } } });
-      const orderNumber = `${testMode ? 'SANDBOX-' : ''}${order.orderNumber}${closed ? `-R${closed + 1}` : ''}`;
-      request = {
-        orderNumber,
-        shippingCustomerName: order.shipRecipientName.slice(0, 50),
-        shippingAddress: order.shipAddressLine1,
-        shippingAddress2: order.shipAddressLine2 ?? undefined,
-        shippingCity: order.shipCity,
-        shippingProvince: order.shipState,
-        shippingZip: order.shipPostalCode,
-        shippingCountry: 'United States',
-        shippingCountryCode: 'US',
-        shippingPhone: order.shipPhone ?? undefined,
-        logisticName: ship.name,
-        fromCountryCode: 'US',
-        /** 3 = create only; paying is a separate, explicit step. */
-        payType: 3,
-        isSandbox: testMode ? 1 : 0,
-        products: lines.map((l) => ({ vid: l.vid, quantity: l.quantity, unitPrice: l.unitPrice, storeLineItemId: l.itemId })),
-      };
+      rows.push(r);
+    }
+    if (unsent.length) rows.push(...(await this.reserve(c, order, unsent, live, shipMethod, staff)));
+
+    const sent = [];
+    let failure: unknown;
+    for (const row of rows) {
       try {
-        row = await this.prisma.vendorOrder.create({
-          data: {
-            vendor: VENDOR,
-            orderId,
-            status: 'SENDING',
-            testMode,
-            shipMethod: ship.name.slice(0, 100),
-            request: request as Prisma.InputJsonValue,
-            submittedBy: staff.email,
-            vendorData: { orderNumber },
-          },
-        });
+        sent.push(await this.create(c.client, order, row, rows.length + live.length - again.length, staff));
       } catch (err) {
-        if (isIntegrityViolation(err)) throw new DomainError(409, `Order ${order.orderNumber} is already being sent to CJ`);
-        throw err;
+        failure ??= err;
+        // Sending the rest would fail alike; they are released to be sent later.
+        if (err instanceof CjApiError && err.accountWide) {
+          const rest = rows.slice(rows.indexOf(row) + 1).map((r) => r.id);
+          await this.prisma.vendorOrder.updateMany({ where: { id: { in: rest }, status: 'SENDING' }, data: { status: 'FAILED', error: 'Not sent: CJ was not available' } });
+          break;
+        }
       }
     }
+    if (failure) throw failure;
+    return sent;
+  }
 
+  /** Plans the parcels and claims them in the database before CJ hears of any. */
+  private async reserve(c: CjConnected, order: Order, lines: Line[], live: VendorOrder[], shipMethod: string | undefined, staff: Staff) {
+    const { testMode } = c.settings;
+    const parcels = await this.cj.parcels(c, lines);
+    const planned = [];
+    for (const parcel of parcels) {
+      const options = await this.cj.freight(c.client, parcel, order.shipPostalCode);
+      // The method was chosen for the order as a whole; a parcel may not have it.
+      const ship = options.find((o) => o.name === shipMethod) ?? (shipMethod && parcels.length === 1 ? undefined : options[0]);
+      if (!ship) {
+        throw new DomainError(409, `CJ doesn't offer ${shipMethod ?? 'shipping'} for ${parcel.map((l) => l.name).join(', ')} (offered: ${options.map((o) => o.name).join(', ') || 'none'})`);
+      }
+      planned.push({ parcel, ship });
+    }
+    // CJ refuses a cancelled order's number, and a sandbox order must never answer for the live one.
+    const closed = await this.prisma.vendorOrder.count({
+      where: { orderId: order.id, vendor: VENDOR, testMode, vendorOrderId: { not: null }, status: { in: CLOSED } },
+    });
+    const first = Math.max(0, ...live.map((r) => r.parcel)) + 1;
+    try {
+      return await this.prisma.$transaction(
+        planned.map(({ parcel, ship }, i) => {
+          const n = first + i;
+          const orderNumber = `${testMode ? 'SANDBOX-' : ''}${order.orderNumber}${n > 1 ? `-P${n}` : ''}${closed ? `-R${closed + 1}` : ''}`;
+          return this.prisma.vendorOrder.create({
+            data: {
+              vendor: VENDOR,
+              orderId: order.id,
+              parcel: n,
+              status: 'SENDING',
+              testMode,
+              shipMethod: ship.name.slice(0, 100),
+              submittedBy: staff.email,
+              vendorData: { orderNumber },
+              request: {
+                orderNumber,
+                shippingCustomerName: order.shipRecipientName.slice(0, 50),
+                shippingAddress: order.shipAddressLine1,
+                shippingAddress2: order.shipAddressLine2 ?? undefined,
+                shippingCity: order.shipCity,
+                shippingProvince: order.shipState,
+                shippingZip: order.shipPostalCode,
+                shippingCountry: 'United States',
+                shippingCountryCode: 'US',
+                shippingPhone: order.shipPhone ?? undefined,
+                logisticName: ship.name,
+                fromCountryCode: 'US',
+                /** 3 = create only; paying is a separate, explicit step. */
+                payType: 3,
+                isSandbox: testMode ? 1 : 0,
+                products: parcel.map((l) => ({ vid: l.vid, quantity: l.quantity, unitPrice: l.unitPrice, storeLineItemId: l.itemId })),
+              } as Prisma.InputJsonValue,
+            },
+          });
+        }),
+      );
+    } catch (err) {
+      if (isIntegrityViolation(err)) throw new DomainError(409, `Order ${order.orderNumber} is already being sent to CJ`);
+      throw err;
+    }
+  }
+
+  private async create(client: CjClient, order: Order, row: VendorOrder, parcels: number, staff: Staff) {
     let answer: Raw;
     try {
-      answer = await client.command<Raw>('shopping/order/createOrderV2', request);
+      answer = await client.command<Raw>('shopping/order/createOrderV2', row.request);
       if (!str(answer?.orderId)) throw new CjApiError('CJ answered without an order ID', 'unavailable', null, true, answer);
     } catch (err) {
       const uncertain = !(err instanceof CjApiError) || err.uncertain;
@@ -254,8 +340,8 @@ export class CjOrderService {
     const fit = await this.useStockedMethod(client, cjId, row.shipMethod);
     const notes = [...(answer.logisticsMiss === true ? ['CJ has no shipping method on this order; choose one on cjdropshipping.com'] : []), ...interceptReasons(answer), ...(fit.note ? [fit.note] : [])];
     const saved = await this.prisma.$transaction(async (tx) => {
-      await recordOrderEvent(tx, orderId, {
-        note: `Sent to CJdropshipping${testMode ? ' (sandbox)' : ''} as order ${cjId}, ${fit.method}`,
+      await recordOrderEvent(tx, order.id, {
+        note: `Sent to CJdropshipping${row.testMode ? ' (sandbox)' : ''} as order ${cjId}${parcels > 1 ? `, parcel ${row.parcel}` : ''}, ${fit.method}`,
         actor: `ADMIN:${staff.email}`,
       });
       return tx.vendorOrder.update({
@@ -277,7 +363,7 @@ export class CjOrderService {
         },
       });
     });
-    log.info(`Order ${order.orderNumber} created at CJ as ${cjId}${testMode ? ' (sandbox)' : ''}`);
+    log.info(`Order ${order.orderNumber} created at CJ as ${cjId}${row.testMode ? ' (sandbox)' : ''}`);
     // CJ leaves the total out of its answer; the order itself has it.
     return this.refreshWith(client, saved.id).catch((err) => {
       if (err instanceof CjApiError) return this.view(saved);
@@ -465,7 +551,7 @@ export class CjOrderService {
       },
     });
     if (!saved.testMode && this.data(saved).trackingNumber && (await this.lines(saved.orderId)).onlyCj) {
-      await this.passOn(saved, 'SYSTEM:cj').catch((err) => {
+      await this.passOn(saved, 'SYSTEM:cj', true).catch((err) => {
         // Someone shipped or cancelled it here meanwhile.
         if (!(err instanceof DomainError)) throw err;
         log.warn(`CJ tracking for order ${saved.orderId} not applied: ${err.message}`);
@@ -474,29 +560,57 @@ export class CjOrderService {
     return this.view(saved);
   }
 
-  /** Ships our order with CJ's tracking number (the customer is emailed), and delivers it when CJ says so. */
-  private async passOn(row: VendorOrder, actor: string) {
-    const { trackingNumber, trackingUrl, carrier } = this.data(row);
-    if (!trackingNumber) throw new DomainError(409, 'CJ has not given a tracking number yet');
-    const order = await this.prisma.order.findUniqueOrThrow({ where: { id: row.orderId }, include: { shipments: true } });
-    if (['PAID', 'CONFIRMED'].includes(order.status)) {
-      await this.adminOrders.createShipment(
-        row.orderId,
-        {
-          carrier: carrier?.slice(0, 100),
-          service: row.shipMethod,
-          trackingNumber: trackingNumber.slice(0, 100),
-          trackingUrl: trackingUrl && /^https?:\/\/\S+$/.test(trackingUrl) ? trackingUrl : undefined,
-        },
-        actor,
-      );
+  /**
+   * Ships our order with CJ's tracking (the customer is emailed), and delivers
+   * it when CJ says so. Shipping is one step for the whole order, so by itself
+   * (`wait`) it happens once every parcel has a tracking number; the parcels
+   * after the first become further shipments. Delivered means all of them.
+   */
+  private async passOn(row: VendorOrder, actor: string, wait = false) {
+    if (!this.data(row).trackingNumber) throw new DomainError(409, 'CJ has not given a tracking number yet');
+    const { lines } = await this.lines(row.orderId);
+    const { live, unsent } = await this.progress(row.orderId, row.testMode, lines);
+    const moving = live.filter((r) => this.data(r).trackingNumber);
+    const complete = !unsent.length && moving.length === live.length;
+    const order = await this.prisma.order.findUniqueOrThrow({ where: { id: row.orderId } });
+    let shipped = ['SHIPPED', 'DELIVERED'].includes(order.status);
+    if (!shipped && wait && !complete) return;
+
+    const known = async () => new Set((await this.prisma.shipment.findMany({ where: { orderId: row.orderId } })).map((s) => s.trackingNumber));
+    for (const r of shipped || complete ? moving : [row]) {
+      const d = this.data(r);
+      const number = trackingKey(d.trackingNumber!);
+      if ((await known()).has(number)) continue;
+      const carrier = d.carrier?.slice(0, 100);
+      const trackingUrl = d.trackingUrl && /^https?:\/\/\S+$/.test(d.trackingUrl) ? d.trackingUrl : undefined;
+      if (!shipped) {
+        await this.adminOrders.createShipment(row.orderId, { carrier, service: r.shipMethod, trackingNumber: number, trackingUrl }, actor);
+        shipped = true;
+        continue;
+      }
+      await this.prisma.$transaction(async (tx) => {
+        await tx.shipment.create({
+          data: {
+            orderId: row.orderId,
+            provider: 'manual',
+            carrier: carrier ?? 'CJ',
+            service: r.shipMethod,
+            trackingNumber: number,
+            trackingUrl,
+            status: 'LABEL_CREATED',
+            events: { create: { status: 'LABEL_CREATED', description: 'Shipping label created', occurredAt: new Date() } },
+          },
+        });
+        await recordOrderEvent(tx, row.orderId, { note: `Another parcel shipped with ${carrier ?? 'CJ'} (${number})`, actor });
+      });
     }
-    if (row.status !== 'DELIVERED') return;
-    const shipment = await this.prisma.shipment.findFirst({
-      where: { orderId: row.orderId, trackingNumber: trackingNumber.replace(/\s+/g, '').toUpperCase(), status: { not: 'DELIVERED' } },
+
+    if (!complete || !live.every((r) => r.status === 'DELIVERED')) return;
+    const open = await this.prisma.shipment.findMany({
+      where: { orderId: row.orderId, trackingNumber: { in: live.map((r) => trackingKey(this.data(r).trackingNumber!)) }, status: { not: 'DELIVERED' } },
     });
-    if (shipment) {
-      await this.adminOrders.addTrackingEvent(shipment.id, { status: 'DELIVERED', description: 'Delivered', location: undefined, occurredAt: undefined }, actor);
+    for (const s of open) {
+      await this.adminOrders.addTrackingEvent(s.id, { status: 'DELIVERED', description: 'Delivered', location: undefined, occurredAt: undefined }, actor);
     }
   }
 
