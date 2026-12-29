@@ -223,6 +223,7 @@ describe('cleanup of unused image files', () => {
     const inSubmission = await upload(1004);
     const lifestyle = await upload(1005);
     const removedFromProduct = await upload(1006);
+    const printFile = await upload(1007);
 
     // On a SKU's gallery; a second SKU's image is then replaced (no longer referenced).
     const csv = (sku: string, url: string) =>
@@ -251,16 +252,21 @@ describe('cleanup of unused image files', () => {
       },
     });
 
+    // The standard artwork a supplier prints for this product.
+    await prisma.vendorProductLink.create({
+      data: { vendor: 'SCALABLE_PRESS', vendorProductId: `CL-${run}`, vendorName: 'Tee', parentProductId: parent.id, skuMap: {}, markupPercent: 50, printFileUrl: printFile.url },
+    });
+
     const dry = await container.imageUploads.cleanup({ dryRun: true, limit: 5000 });
     expect(dry.storageKeys).toEqual(expect.arrayContaining([orphan.storageKey, removedFromProduct.storageKey]));
-    for (const kept of [onProduct, recent, inSubmission, lifestyle]) expect(dry.storageKeys).not.toContain(kept.storageKey);
+    for (const kept of [onProduct, recent, inSubmission, lifestyle, printFile]) expect(dry.storageKeys).not.toContain(kept.storageKey);
     expect(storage.objects.has(orphan.storageKey)).toBe(true);
 
     const done = await container.imageUploads.cleanup({ limit: 5000 });
     expect(done.removed).toBeGreaterThanOrEqual(2);
     expect(storage.objects.has(orphan.storageKey)).toBe(false);
     expect(storage.objects.has(removedFromProduct.storageKey)).toBe(false);
-    for (const kept of [onProduct, recent, inSubmission, lifestyle]) expect(storage.objects.has(kept.storageKey)).toBe(true);
+    for (const kept of [onProduct, recent, inSubmission, lifestyle, printFile]) expect(storage.objects.has(kept.storageKey)).toBe(true);
     expect((await prisma.imageUpload.findUnique({ where: { storageKey: orphan.storageKey } }))!.deletedAt).not.toBeNull();
 
     // Already removed files are not picked again.
