@@ -18,6 +18,8 @@ export interface ObjectStorage {
   delete(keys: string[]): Promise<void>;
   /** The key behind one of this store's public URLs, or null for any other URL. */
   keyOf(url: string): string | null;
+  /** True only for a link on this store's own host. keyOf also reads keys from other Vercel Blob stores, so it proves nothing about whose file it is. */
+  owns(url: string): boolean;
   /** The public URL an object stored under `key` has (or will have). */
   urlFor(key: string): string;
   /** An object's bytes, or null when there is none under `key`. */
@@ -77,12 +79,11 @@ export class VercelBlobStorage implements ObjectStorage {
     await del(keys, { token: this.token });
   }
 
-  /** The store id is the token's fourth part (vercel_blob_rw_<storeId>_<secret>); its URL host is that, lowercased. */
   urlFor(key: string): string {
     if (this.publicBaseUrl) return `${this.publicBaseUrl}/${key}`;
-    const storeId = this.token.split('_')[3]?.toLowerCase();
-    if (!storeId) throw new Error('BLOB_READ_WRITE_TOKEN is not a Vercel Blob read-write token');
-    return `https://${storeId}.public.blob.vercel-storage.com/${key.split('/').map(encodeURIComponent).join('/')}`;
+    const base = this.storeUrl();
+    if (!base) throw new Error('BLOB_READ_WRITE_TOKEN is not a Vercel Blob read-write token');
+    return `${base}/${key.split('/').map(encodeURIComponent).join('/')}`;
   }
 
   async get(key: string): Promise<Buffer | null> {
@@ -116,6 +117,16 @@ export class VercelBlobStorage implements ObjectStorage {
     }
     return u.hostname.endsWith('.public.blob.vercel-storage.com') ? decodeURIComponent(u.pathname.slice(1)) || null : null;
   }
+
+  owns(url: string): boolean {
+    return [this.publicBaseUrl, this.storeUrl()].some((base) => !!base && isUnder(url, base));
+  }
+
+  /** The store id is the token's fourth part (vercel_blob_rw_<storeId>_<secret>); its URL host is that, lowercased. */
+  private storeUrl(): string | null {
+    const storeId = this.token.split('_')[3]?.toLowerCase();
+    return storeId ? `https://${storeId}.public.blob.vercel-storage.com` : null;
+  }
 }
 
 /** Uploads switched off: links still work, files are refused. */
@@ -130,6 +141,10 @@ export class DisabledStorage implements ObjectStorage {
 
   keyOf(): string | null {
     return null;
+  }
+
+  owns(): boolean {
+    return false;
   }
 
   urlFor(): string {
@@ -160,6 +175,14 @@ function parseUrl(url: string): URL | null {
   } catch {
     return null;
   }
+}
+
+/** True when `url` is a file under `base`, compared as parsed URLs so look-alike hosts, logins and ports don't pass. */
+function isUnder(url: string, base: string): boolean {
+  const u = parseUrl(url);
+  if (!u || u.username || u.password) return false;
+  const prefix = `${new URL(base).href.replace(/\/+$/, '')}/`;
+  return u.href.startsWith(prefix) && u.href.length > prefix.length;
 }
 
 /** The path after `base/`, or null when `url` is not under `base`. */

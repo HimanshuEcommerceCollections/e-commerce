@@ -38,12 +38,22 @@ const TEMPLATES: Record<string, unknown[]> = {
 
 /** Files on the public web, by URL; a string body is a web page. */
 const web = new Map<string, Buffer | string>();
+/** Redirects on the public web, by URL; `opened` lists every link asked for. */
+const redirects = new Map<string, string>();
+const opened: string[] = [];
 const orders: any[] = [];
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 const realFetch = globalThis.fetch;
-const fakeFetch = async (input: string | URL | Request, init?: RequestInit) => {
+const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
   const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
-  if (url.hostname.endsWith('.test.local')) {
+  const location = redirects.get(url.href);
+  if (location !== undefined || web.has(url.href) || url.hostname.endsWith('.test.local')) opened.push(url.href);
+  if (location !== undefined) {
+    // As the real fetch: 'follow' goes on by itself, 'manual' hands back the 3xx.
+    if (init?.redirect === 'manual') return new Response(null, { status: 302, headers: { Location: location } });
+    return fakeFetch(new URL(location, url), init);
+  }
+  if (web.has(url.href) || url.hostname.endsWith('.test.local')) {
     const key = storage.keyOf(url.href);
     const file = web.get(url.href) ?? (key ? storage.objects.get(key) : undefined);
     return file === undefined ? new Response('gone', { status: 404 }) : new Response(typeof file === 'string' ? file : new Uint8Array(file));
@@ -225,6 +235,65 @@ describe('Gooten print artwork', () => {
     expect(orders.length).toBe(sent);
     await prisma.podDesign.update({ where: { id: good.id }, data: { printFileUrl: good.print } });
     expect((await submit(orderId)).status).toBe(201);
+  });
+
+  it("takes a customer's design only from our own storage", async () => {
+    const good = await fileFor(POSTER, POSTER.skus[0]!, 2400, 3000);
+    const parentProductId = good.product.parentId;
+    const path = new URL(good.print).pathname;
+    for (const host of ['other99.public.blob.vercel-storage.com', 'img.test.local.evil.example', 'cdn.test.local']) {
+      const theirs = `https://${host}${path}`;
+      web.set(theirs, png(2400, 3000));
+      const made = await request(app).post('/api/personalize/designs').send({ parentProductId, productId: good.product.id, printFileUrl: theirs, previewUrl: good.preview });
+      expect(made.status, host).toBe(400);
+
+      // A design row that already points elsewhere is stopped before the link is opened.
+      await prisma.podDesign.update({ where: { id: good.id }, data: { printFileUrl: theirs } });
+      const sent = orders.length;
+      opened.length = 0;
+      const res = await submit(await paidOrder(POSTER.skus[0]!, good.id));
+      expect([res.status, res.body.message], host).toEqual([409, expect.stringContaining('not in our image storage')]);
+      expect([orders.length, opened]).toEqual([sent, []]);
+    }
+  });
+
+  it("refuses a customer's design that redirects, even to a good file", async () => {
+    const good = await fileFor(POSTER, POSTER.skus[0]!, 2400, 3000);
+    const target = 'https://cdn.test.local/redirect-target.png';
+    web.set(target, png(2400, 3000));
+    redirects.set(good.print, target);
+    const sent = orders.length;
+    opened.length = 0;
+    const res = await submit(await paidOrder(POSTER.skus[0]!, good.id));
+    redirects.delete(good.print);
+    expect([res.status, res.body.message]).toEqual([409, expect.stringContaining('must not redirect')]);
+    expect(orders.length).toBe(sent);
+    expect(opened).toEqual([good.print]);
+  });
+
+  it('follows a supplier link through public redirects only', async () => {
+    const at = (name: string) => `https://cdn.test.local/${name}`;
+    web.set(at('final.png'), png(2700, 1100));
+    redirects.set(at('share'), '/hop');
+    redirects.set(at('hop'), at('final.png'));
+    expect((await setLink(MUG, { printFileUrl: at('share') })).status).toBe(200);
+
+    for (const bad of ['http://cdn.test.local/final.png', 'https://169.254.169.254/latest', 'https://2130706433/x.png', 'https://localhost/x.png',
+      'https://localhost./x.png', 'https://[::1]/x.png', 'https://metadata.google.internal./x.png', 'file:///etc/passwd']) {
+      // Were it opened, it would answer with a perfect file.
+      web.set(new URL(bad).href, png(2700, 1100));
+      redirects.set(at('trap'), at('trap-2'));
+      redirects.set(at('trap-2'), bad);
+      opened.length = 0;
+      const res = await setLink(MUG, { printFileUrl: at('trap') });
+      expect(res.status, bad).toBe(400);
+      expect(opened, bad).toEqual([at('trap'), at('trap-2')]);
+    }
+
+    redirects.set(at('loop'), at('loop'));
+    opened.length = 0;
+    expect((await setLink(MUG, { printFileUrl: at('loop') })).status).toBe(400);
+    expect(opened).toHaveLength(6);
   });
 
   it('sells only the sizes a standard print file fits', async () => {

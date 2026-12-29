@@ -115,16 +115,31 @@ export async function isDisplayImage(db: Db, url: string): Promise<boolean> {
 }
 
 const PROBE_BYTES = 1024 * 1024;
+const MAX_REDIRECTS = 5;
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
 /**
  * Opens a print file the way Gooten would, over the public web, and reads its
  * real type and size from the first bytes (print files can be very large).
+ * Redirects are followed by hand: every hop must be a public https link too.
  */
-export async function probeArtwork(url: string, timeoutMs: number): Promise<{ width: number; height: number } | { problem: string }> {
+export async function probeArtwork(url: string, timeoutMs: number, maxRedirects = MAX_REDIRECTS): Promise<{ width: number; height: number } | { problem: string }> {
   if (!isPublicHttps(url)) return { problem: 'must be a public https:// link' };
   let body: Buffer;
   try {
-    const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(timeoutMs), headers: { Accept: 'image/png,image/jpeg' } });
+    const signal = AbortSignal.timeout(timeoutMs);
+    const open = (link: string) => fetch(link, { redirect: 'manual', signal, headers: { Accept: 'image/png,image/jpeg' } });
+    let at = url;
+    let res = await open(at);
+    for (let hops = 0; REDIRECTS.has(res.status); hops++) {
+      const location = res.headers.get('location');
+      await res.body?.cancel().catch(() => undefined);
+      if (hops >= maxRedirects) return { problem: maxRedirects ? 'redirects too many times' : 'must not redirect' };
+      if (!location || !URL.canParse(location, at)) return { problem: 'redirects to a broken link' };
+      at = new URL(location, at).href;
+      if (!isPublicHttps(at)) return { problem: 'redirects to a link that is not public https://' };
+      res = await open(at);
+    }
     if (!res.ok) {
       await res.body?.cancel().catch(() => undefined);
       return { problem: `can't be opened (HTTP ${res.status})` };
@@ -147,9 +162,11 @@ export async function probeArtwork(url: string, timeoutMs: number): Promise<{ wi
 
 function isPublicHttps(url: string): boolean {
   try {
-    const { protocol, hostname } = new URL(url);
+    const { protocol, hostname: host } = new URL(url);
+    // "localhost." is localhost: drop the root dot before looking at the name.
+    const hostname = host.replace(/\.$/, '');
     // Real print files live on named hosts; this also keeps the server off internal addresses.
-    return protocol === 'https:' && hostname.includes('.') && !/^[\d.]+$/.test(hostname) && !hostname.endsWith('.internal');
+    return protocol === 'https:' && hostname.includes('.') && !/^[\d.]+$/.test(hostname) && !/\.(internal|localhost)$/.test(hostname);
   } catch {
     return false;
   }

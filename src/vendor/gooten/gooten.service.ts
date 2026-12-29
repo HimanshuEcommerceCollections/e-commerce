@@ -7,6 +7,7 @@ import { PRODUCT_STATUSES } from '../../common/enums';
 import type { ConnectionResult, IntegrationService, ResolvedIntegration } from '../../integrations/integration.service';
 import { PROVIDERS } from '../../integrations/providers';
 import { recordOrderEvent } from '../../order/order-events';
+import type { ImageUploadService } from '../../product/image-upload.service';
 import { LIVE_PARENT, vendorProductCounts } from '../../product/live-products';
 import {
   areaFor,
@@ -186,6 +187,7 @@ export class GootenService {
     private readonly catalog: CatalogAdminService,
     private readonly timeoutMs: number,
     private readonly currency: string,
+    private readonly images: Pick<ImageUploadService, 'owns'>,
   ) {
     integrations.registerTester(VENDOR, (i) => this.testConnection(i));
   }
@@ -534,6 +536,11 @@ export class GootenService {
     return areas;
   }
 
+  /** Opens and measures a print file. Our own storage never redirects, so a redirect there is refused. */
+  private probe(url: string) {
+    return probeArtwork(url, this.timeoutMs, this.images.owns(url) ? 0 : undefined);
+  }
+
   /** The print_spec to store: staff's mockup and placement, Gooten's print areas, and the checked print file. */
   private async printData(skus: string[], spec: PrintSpec | null, printFileUrl: string | null): Promise<GootenPrintData> {
     const areas = await this.skuAreas(skus);
@@ -545,7 +552,7 @@ export class GootenService {
       if (printFileUrl === spec?.mockupUrl || (await isDisplayImage(this.prisma, printFileUrl))) {
         throw new ValidationError({ printFileUrl: NOT_A_MOCKUP });
       }
-      const found = await probeArtwork(printFileUrl, this.timeoutMs);
+      const found = await this.probe(printFileUrl);
       if ('problem' in found) throw new ValidationError({ printFileUrl: `The print file ${found.problem}` });
       // Sizes it doesn't fit stay unavailable; it has to fit at least one.
       const problems = Object.values(areas).map((a) => (isArea(a) ? sizeProblem(found, a) : a.problem));
@@ -646,11 +653,15 @@ export class GootenService {
   /**
    * The image Gooten gets for each line, checked just before sending: the file
    * is opened over the web, measured, and matched to that SKU's print area.
-   * Any problem stops the whole order, so nothing is printed wrong.
+   * A customer's design must be in our own storage; staff may link a print
+   * file elsewhere. Any problem stops the whole order, so nothing is printed wrong.
    */
   private async checkedArtwork(lines: Awaited<ReturnType<GootenService['vendorLines']>>['lines']) {
     const problems: string[] = [];
-    for (const l of lines) if ('problem' in l.artwork) problems.push(`${l.productName}: ${l.artwork.problem}`);
+    for (const l of lines) {
+      if ('problem' in l.artwork) problems.push(`${l.productName}: ${l.artwork.problem}`);
+      else if (l.item.designId && !this.images.owns(l.artwork.url)) problems.push(`${l.productName}: the customer's design is not in our image storage`);
+    }
     const images: GootenOrderRequest['Items'][number]['Images'] = [];
     if (!problems.length) {
       const areas = await this.skuAreas(lines.map((l) => l.vendorSku));
@@ -658,7 +669,7 @@ export class GootenService {
       const files = new Map(
         await Promise.all(
           urls.map(async (u) => {
-            const found = (await isDisplayImage(this.prisma, u)) ? { problem: 'is a product photo or preview' } : await probeArtwork(u, this.timeoutMs);
+            const found = (await isDisplayImage(this.prisma, u)) ? { problem: 'is a product photo or preview' } : await this.probe(u);
             return [u, found] as const;
           }),
         ),

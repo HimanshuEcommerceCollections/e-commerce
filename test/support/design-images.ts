@@ -13,6 +13,9 @@ export class MemoryStorage implements ObjectStorage {
   keyOf(url: string) {
     return keyUnder(url, 'https://img.test.local');
   }
+  owns(url: string) {
+    return new URL(url).origin === 'https://img.test.local';
+  }
   urlFor(key: string) {
     return `https://img.test.local/${key}`;
   }

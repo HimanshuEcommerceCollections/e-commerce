@@ -20,6 +20,9 @@ class MemoryStorage implements ObjectStorage {
   keyOf(url: string) {
     return keyUnder(url, 'https://img.test.local');
   }
+  owns(url: string) {
+    return new URL(url).origin === 'https://img.test.local';
+  }
   urlFor(key: string) {
     return `https://img.test.local/${key}`;
   }
@@ -275,5 +278,30 @@ describe('Vercel Blob URLs', () => {
     expect(blob.keyOf('https://cdn.example.com/products/a.png')).toBeNull();
     const custom = new VercelBlobStorage('token', 'https://images.example.com');
     expect(custom.keyOf('https://images.example.com/products/a.png')).toBe('products/a.png');
+  });
+
+  it('owns only links on its own store and custom domain', () => {
+    const key = 'products/2026/11/x-10x10.png';
+    const blob = new VercelBlobStorage('vercel_blob_rw_AbC123_secret');
+    expect(blob.owns(blob.urlFor(key))).toBe(true);
+    const host = 'abc123.public.blob.vercel-storage.com';
+    for (const url of [
+      `https://other99.public.blob.vercel-storage.com/${key}`,
+      `https://${host}.evil.example/${key}`,
+      `https://${host}@evil.example/${key}`,
+      `https://user:pass@${host}/${key}`,
+      `https://${host}:8443/${key}`,
+      `http://${host}/${key}`,
+      `https://${host}/`,
+      `https://evil.example/?u=https://${host}/${key}`,
+      'not a link',
+    ]) {
+      expect(blob.owns(url), url).toBe(false);
+    }
+    const custom = new VercelBlobStorage('vercel_blob_rw_AbC123_secret', 'https://images.example.com');
+    expect(custom.owns(`https://images.example.com/${key}`)).toBe(true);
+    expect(custom.owns(`https://${host}/${key}`)).toBe(true);
+    expect(custom.owns(`https://images.example.com.evil.example/${key}`)).toBe(false);
+    expect(new VercelBlobStorage('token').owns(`https://${host}/${key}`)).toBe(false);
   });
 });

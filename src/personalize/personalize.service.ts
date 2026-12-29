@@ -296,7 +296,7 @@ export class PersonalizeService {
 
   /** A URL in our storage with its recorded size and type; anything else is a 400. */
   private async ownUpload(url: string, field: string) {
-    const meta = this.images.describe(url);
+    const meta = this.images.owns(url) ? this.images.describe(url) : null;
     const row = meta ? await this.prisma.imageUpload.findUnique({ where: { storageKey: meta.storageKey } }) : null;
     if (!row || row.deletedAt) throw new ValidationError({ [field]: 'upload the image first' });
     return row;

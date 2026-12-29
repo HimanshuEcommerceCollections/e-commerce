@@ -261,6 +261,11 @@ export class ImageUploadService {
     return { removed: orphans.length, storageKeys, dryRun };
   }
 
+  /** True for a link to our own storage host, and no other store's. */
+  owns(url: string): boolean {
+    return this.storage.owns(url);
+  }
+
   /** Storage key, and size and type when the key carries them, for one of our URLs; null for any other URL. */
   describe(url: string): ImageMeta | null {
     const storageKey = this.storage.keyOf(url);
