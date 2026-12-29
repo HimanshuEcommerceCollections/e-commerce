@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { assertDesignFits, assertPlainAllowed } from '../personalize/personalize.service';
 import { reconcileProviderRefund } from '../admin/refund-reconciliation';
 import type { AnalyticsService } from '../analytics/analytics.service';
+import { isDiscontinued } from '../vendor/discontinued';
 import { CART_PRODUCT_INCLUDE, type CartProduct } from '../cart/cart-pricing';
 import { CartLinesSchema, type CartLineInput } from '../cart/cart.service';
 import { RETURN_METHODS, RETURN_REFUND_TARGETS, SHIPPING_METHODS, type OrderStatus, type ShippingMethod } from '../common/enums';
@@ -624,7 +625,7 @@ export class OrderService implements PaymentEventHandler {
       const bought: { product: CartProduct; quantity: number; design: PodDesign | null }[] = [];
       for (const item of requested) {
         const product = await findProduct(tx, item.productId);
-        if (!product || product.status !== 'ACTIVE') throw new ProductUnavailableError(item.productId);
+        if (!product || product.status !== 'ACTIVE' || isDiscontinued(product)) throw new ProductUnavailableError(item.productId);
         // Print on demand: the shopper's design must be for this product.
         const design = item.designId ? await assertDesignFits(tx, item.designId, product) : null;
         if (!design) await assertPlainAllowed(tx, product);

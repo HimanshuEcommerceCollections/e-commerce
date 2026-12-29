@@ -3,6 +3,7 @@ import { PRODUCT_STATUSES, type ProductStatus } from '../../common/enums';
 import { InvalidImportFileError } from '../../common/errors';
 import { logger } from '../../common/logger';
 import { TX } from '../../db';
+import { discontinuedMessage, isDiscontinued } from '../../vendor/discontinued';
 import { COLUMNS, keyOf, type ImportColumn } from './columns';
 import type { CatalogFileReader, UploadedFile } from './file-reader';
 import { RowResult, parseInteger, parseMoney, parsePercent, type RowError } from './import.service';
@@ -105,7 +106,7 @@ export class CatalogBulkUpdateService {
         // Row locks first: the stock levels read below can't change before the write (NFR-08).
         await tx.$queryRaw`SELECT id FROM products WHERE sku = ANY(${skus}::text[]) AND deleted = false FOR UPDATE`;
         const current = new Map(
-          (await tx.product.findMany({ where: { sku: { in: skus }, deleted: false, parent: { deleted: false } } })).map((p) => [p.sku, p]),
+          (await tx.product.findMany({ where: { sku: { in: skus }, deleted: false, parent: { deleted: false } }, include: { parent: { select: { vendorLink: { select: { vendor: true } } } } } })).map((p) => [p.sku, p]),
         );
         let changed = 0;
         let same = 0;
@@ -114,6 +115,10 @@ export class CatalogBulkUpdateService {
           const product = current.get(p.r.sku);
           if (!product) {
             p.r.reject('Unknown SKU_ID');
+            continue;
+          }
+          if (p.status === 'ACTIVE' && isDiscontinued(product)) {
+            p.r.reject(discontinuedMessage(product.sku));
             continue;
           }
           const price = p.price ?? product.price;

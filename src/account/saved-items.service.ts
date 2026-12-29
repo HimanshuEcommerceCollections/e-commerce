@@ -5,6 +5,7 @@ import { money } from '../common/api-response';
 import { isIntegrityViolation } from '../common/error-handler';
 import { DomainError, ProductNotFoundError } from '../common/errors';
 import { isUuid, requiredUuid } from '../common/validation';
+import { onSale } from '../vendor/discontinued';
 import { SHOPPER_PRODUCT_INCLUDE, toShopperProduct } from './shopper-product';
 
 export const SaveItemSchema = z.object({ productId: requiredUuid() });
@@ -89,7 +90,7 @@ export class SavedItemService {
     const ids = [...new Set(productIds.map((id) => id.toLowerCase()))];
     if (ids.length) {
       const products = await this.prisma.product.findMany({
-        where: { id: { in: ids }, deleted: false, status: 'ACTIVE' },
+        where: { id: { in: ids }, ...onSale() },
         select: { id: true, price: true },
       });
       await this.prisma.savedItem.createMany({
@@ -110,7 +111,7 @@ export class SavedItemService {
 
 /** Only published, live SKUs can be saved (anything else is a 404, as on the product page). */
 function findSaveable(db: PrismaClient, productId: string) {
-  return db.product.findFirst({ where: { id: productId, deleted: false, status: 'ACTIVE' }, select: { id: true, price: true } });
+  return db.product.findFirst({ where: { id: productId, ...onSale() }, select: { id: true, price: true } });
 }
 
 function toSavedItem(row: SavedRow) {

@@ -8,6 +8,7 @@ import type { ConnectionResult, IntegrationService, ResolvedIntegration } from '
 import { PROVIDERS } from '../../integrations/providers';
 import { recordOrderEvent } from '../../order/order-events';
 import { LIVE_PARENT, vendorProductCounts } from '../../product/live-products';
+import { isDiscontinuedVendor } from '../discontinued';
 import {
   GootenApiError,
   GootenClient,
@@ -146,6 +147,10 @@ const toConnection = (i: ResolvedIntegration, timeoutMs: number): GootenConnecti
   timeoutMs,
 });
 
+const DISCONTINUED = 'Gooten is discontinued: imports, updates and orders are off.';
+const notConnected = () =>
+  isDiscontinuedVendor(VENDOR) ? DISCONTINUED : 'Gooten is not connected. Add it under Settings › API integrations.';
+
 export class GootenService {
   /** Keyed by recipe ID, so a changed recipe never serves the old catalog. */
   private catalogCache = new Map<string, { at: number; products: GootenProduct[] }>();
@@ -163,8 +168,9 @@ export class GootenService {
 
   // ── Connection ────────────────────────────────────────────────────────────
 
-  /** The enabled Gooten integration's credentials, or null when there is none. */
+  /** The enabled Gooten integration's credentials, or null when there is none or Gooten is discontinued. Every API call starts here or in testConnection. */
   private async connection(): Promise<{ conn: GootenConnection; client: GootenClient; integration: ResolvedIntegration } | null> {
+    if (isDiscontinuedVendor(VENDOR)) return null;
     const integration = await this.integrations.resolve(VENDOR);
     if (!integration) return null;
     const conn = toConnection(integration, this.timeoutMs);
@@ -173,12 +179,13 @@ export class GootenService {
 
   private async connect() {
     const c = await this.connection();
-    if (!c) throw new DomainError(409, 'Gooten is not connected. Add it under Settings › API integrations.');
+    if (!c) throw new DomainError(409, notConnected());
     return c;
   }
 
   /** Used by Settings › API integrations › Test connection. */
   async testConnection(i: ResolvedIntegration): Promise<ConnectionResult> {
+    if (isDiscontinuedVendor(VENDOR)) return { ok: false, message: DISCONTINUED };
     const conn = toConnection(i, this.timeoutMs);
     if (!conn.recipeId) return { ok: false, message: 'Add the recipe ID first' };
     const res = await new GootenClient(conn).products('US', this.currency);
@@ -191,13 +198,15 @@ export class GootenService {
   }
 
   async status() {
-    const [products, ordersSent, c] = await Promise.all([
+    const [products, ordersSent, c, saved] = await Promise.all([
       vendorProductCounts(this.prisma).then((m) => m.get(VENDOR) ?? { inCatalog: 0, live: 0 }),
       this.prisma.vendorOrder.count({ where: { vendor: VENDOR, vendorOrderId: { not: null } } }),
       this.connection(),
+      // Without its keys: past orders stay readable on the tab while Gooten is off.
+      this.prisma.integration.findFirst({ where: { provider: VENDOR, enabled: true }, select: { slug: true, name: true } }),
     ]);
     let connection: { ok: boolean; products?: number; error?: string };
-    if (!c) connection = { ok: false, error: 'Gooten is not connected. Add it under Settings › API integrations.' };
+    if (!c) connection = { ok: false, error: notConnected() };
     else {
       try {
         connection = { ok: true, products: (await this.products(c)).length };
@@ -207,7 +216,7 @@ export class GootenService {
     }
     return {
       vendor: VENDOR,
-      integration: c ? { slug: c.integration.slug, name: c.integration.name } : null,
+      integration: saved,
       recipeIdConfigured: !!c?.conn.recipeId,
       billingKeyConfigured: !!c?.conn.partnerBillingKey,
       testMode: c?.conn.testMode ?? true,

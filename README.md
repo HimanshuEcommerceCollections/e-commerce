@@ -30,6 +30,8 @@ npm run demo:csv -- --image-base https://<web-client>/daylora   # the demo catal
 
 `seed:demo` is idempotent. Accounts come from the `SEED_*` variables when set, otherwise: `admin@example.com` / `Admin12345` (admin), `catalog@example.com` / `Catalog12345` (catalog staff), `jordan.m@example.com` / `Customer123` (customer with orders in several states). Product images point at the web client's `public/daylora/` files on `http://localhost:3000`. In Docker, set `SEED_DEMO=true` to run it on container start (each run resets the demo SKUs' prices and stock), and `DEMO_IMAGE_BASE` (e.g. `https://<web-client>/daylora`) to point the images at a deployed web client.
 
+**Discontinued vendors.** A vendor listed in `src/vendor/discontinued.ts` (Gooten) can't be shown, bought, activated or called, whatever its products' status. After deploying a change to that list, run `npm run vendor:deactivate -- GOOTEN` against the database: a dry run that counts the products and lists unshipped orders to review. Add `--apply` to set them INACTIVE; the earlier statuses go to the audit log. To bring a vendor back, take it off the list (don't revert the code: that removes the script), deploy, then run it with `--restore --apply`.
+
 On Vercel (project `e-commerce-server`): `api/index.ts` exports the Express app and `vercel.json` rewrites every path to it. Set `DATABASE_URL`, `JWT_SECRET`, `CORS_ALLOWED_ORIGINS` and `CRON_SECRET` in the project's Environment Variables, with `SERVER_FORWARD_HEADERS_STRATEGY=framework` (Vercel is a reverse proxy). There is no long-lived process, so the pending-order expiry scan runs from the Vercel cron in `vercel.json`, which calls `/internal/cron/expire-pending` with `Authorization: Bearer $CRON_SECRET`. It runs hourly, not more often: Neon's free compute only suspends after 5 idle minutes, so a tighter schedule keeps the database awake around the clock. An abandoned checkout can therefore hold its stock for up to `ORDER_PENDING_EXPIRY_MINUTES` plus an hour. Vercel caps request bodies at 4.5 MB, so keep `CATALOG_IMPORT_MAX_FILE_SIZE` at or below that there.
 
 Checks:
@@ -56,7 +58,7 @@ TEST_DATABASE_URL=postgresql://... npm test   # or point the tests at an empty d
 | `src/payment/` | Gateway interface, manual and Stripe gateways, webhook store and service |
 | `src/seller/` | Seller portal: submissions, the review queue and seller stock |
 | `src/crm/` | CRM for the admin team: customers, the supplier pipeline, tickets, tasks, dashboard |
-| `src/vendor/` | Supplier adapters: Gooten, Scalable Press, CJdropshipping (`npm run cj:mock` runs a local stand-in for the CJ API) |
+| `src/vendor/` | Supplier adapters: Gooten (discontinued, see `discontinued.ts`), Scalable Press, CJdropshipping (`npm run cj:mock` runs a local stand-in for the CJ API) |
 | `prisma/` | Schema and migrations |
 | `test/` | Vitest integration tests against a real Postgres |
 | `postman/` | Postman collection, environment and a sample import file |

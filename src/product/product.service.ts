@@ -21,6 +21,7 @@ import {
 } from '../common/validation';
 import { TX, type Db } from '../db';
 import { NO_STORED_IMAGES, type DescribeImage, type StoredImages } from './image-upload.service';
+import { isDiscontinued, onSale } from '../vendor/discontinued';
 import { checkActiveProducts } from '../vendor/scalablepress/scalablepress.activation';
 import {
   PRODUCT_INCLUDE,
@@ -229,12 +230,12 @@ export class ProductService {
   private visibleDetail(product: ProductWithRelations | null, ref: string, requesterId: string | null, isAdmin: boolean) {
     if (!product) throw new ProductNotFoundError(ref);
     const canSeeUnpublished = isAdmin || product.merchantId === requesterId;
-    if (product.status !== 'ACTIVE' && !canSeeUnpublished) throw new ProductNotFoundError(ref);
+    if ((product.status !== 'ACTIVE' || isDiscontinued(product)) && !canSeeUnpublished) throw new ProductNotFoundError(ref);
     return toDetail(this.prisma, product, canSeeUnpublished);
   }
 
   findAllActive(pageable: Pageable) {
-    return this.page({ status: 'ACTIVE', deleted: false }, pageable);
+    return this.page(onSale(), pageable);
   }
 
   findByMerchant(merchantId: string, pageable: Pageable) {
@@ -242,7 +243,7 @@ export class ProductService {
   }
 
   findByCategory(categoryId: string, pageable: Pageable) {
-    return this.page({ categoryId, status: 'ACTIVE', deleted: false }, pageable);
+    return this.page({ categoryId, ...onSale() }, pageable);
   }
 
   private async page(where: Prisma.ProductWhereInput, pageable: Pageable) {

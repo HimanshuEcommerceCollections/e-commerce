@@ -16,6 +16,7 @@
     "cj:mock": "tsx scripts/cj-mock-server.ts",
     "seed:demo": "tsx src/scripts/seed-demo.ts",
     "seed:accounts": "tsx src/scripts/seed-accounts.ts",
+    "vendor:deactivate": "tsx src/scripts/deactivate-vendor.ts",
     "demo:csv": "tsx src/scripts/demo-catalog-csv.ts",
     "emails:build": "tsx src/scripts/build-email-templates.ts",
     "typecheck": "tsc --noEmit",

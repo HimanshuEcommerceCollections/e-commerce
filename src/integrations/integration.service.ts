@@ -2,6 +2,7 @@ import { Prisma, type Integration, type PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { DomainError } from '../common/errors';
 import { ValidationError } from '../common/validation';
+import { isDiscontinuedVendor } from '../vendor/discontinued';
 import { PROVIDERS, PROVIDER_IDS, type ProviderSpec } from './providers';
 import { vendorProductCounts } from '../product/live-products';
 import type { SecretBox } from './secret-box';
@@ -209,6 +210,7 @@ export class IntegrationService {
 
   async create(input: z.output<typeof IntegrationCreateSchema>, actor: string) {
     const spec = this.spec(input.provider);
+    if (isDiscontinuedVendor(spec.id)) throw new DomainError(409, `${spec.label} is discontinued and can't be connected`);
     if (spec.single && (await this.prisma.integration.count({ where: { provider: spec.id } }))) {
       throw new DomainError(409, `A ${spec.label} integration already exists; edit it instead`);
     }
