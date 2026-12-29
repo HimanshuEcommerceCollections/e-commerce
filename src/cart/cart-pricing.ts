@@ -35,6 +35,8 @@ export interface CartLine {
   quantity: number;
   /** A personalized line's design (print on demand). */
   design?: PodDesign | null;
+  /** The supplier has no artwork it could print for this line. */
+  unprintable?: boolean;
 }
 
 /** Live (not deleted) products by id, with images. Unknown ids are simply absent. */
@@ -50,10 +52,12 @@ export async function loadCartProducts(db: Db, ids: string[]): Promise<Map<strin
 /** Buyable right now: published and with stock (FR-ST-13). */
 export const isPurchasable = (p: Pick<CartProduct, 'status' | 'stockQuantity'>) => p.status === 'ACTIVE' && p.stockQuantity > 0;
 
+const isBuyable = (l: CartLine) => isPurchasable(l.product) && !l.unprintable;
+
 /** Σ price × qty over the buyable lines: what a promotion's minimum and percentage apply to. */
 export function purchasableSubtotal(lines: CartLine[]): Prisma.Decimal {
   return lines
-    .filter((l) => isPurchasable(l.product))
+    .filter(isBuyable)
     .reduce((acc, l) => acc.add(l.product.price.mul(l.quantity)), new Prisma.Decimal(0));
 }
 
@@ -112,7 +116,7 @@ export function priceCart(
   method: ShippingMethod = 'STANDARD',
   options: CartPricingOptions = {},
 ): PricedCart {
-  const live = lines.filter((l) => isPurchasable(l.product));
+  const live = lines.filter(isBuyable);
   const priced = priceLines(
     live.map((l) => ({ unitPrice: l.product.price, quantity: l.quantity, taxRate: l.product.taxRate })),
     method,
@@ -174,7 +178,7 @@ export function toCheckoutQuote(
   currency: string,
   options: CartPricingOptions = {},
 ) {
-  const live = lines.filter((l) => isPurchasable(l.product));
+  const live = lines.filter(isBuyable);
   const express = live.length > 0 && live.every((l) => shipsExpress(l.product));
   const method = requested === 'EXPRESS' && !express ? 'STANDARD' : requested;
   const priced = priceCart(lines, rules, method, options);

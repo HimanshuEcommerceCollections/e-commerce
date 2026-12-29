@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { accountShopping } from './support/account-shopping';
+import { png } from './support/design-images';
 import { harness } from './support/harness';
 
 /**
@@ -26,6 +27,7 @@ const json = (body: unknown, status = 200) =>
 const realFetch = globalThis.fetch;
 const fakeFetch = async (input: string | URL | Request, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
+  if (url.href === 'https://cdn.test.local/art.png') return new Response(new Uint8Array(png(2700, 1100)));
   if (url.hostname !== 'api.print.io') return realFetch(input, init);
   const path = url.pathname.replace('/api/v/5/source/api/', '');
   const body = init?.body ? JSON.parse(String(init.body)) : undefined;
@@ -62,6 +64,10 @@ const fakeFetch = async (input: string | URL | Request, init?: RequestInit) => {
         ],
       })),
     });
+  }
+  if (path === 'producttemplates/') {
+    const Layers = [{ Id: 'L1', Type: 'Image', IncludeInPrint: true, X1: 0, X2: 2700, Y1: 0, Y2: 1100 }];
+    return json({ Options: [{ Name: 'Single', DPI: 300, IsDefault: true, Spaces: [{ Id: 'WRAP', Layers }] }] });
   }
   if (path === 'shippingprices/') {
     return json({
@@ -263,7 +269,7 @@ describe('Gooten vendor integration', () => {
       SourceId: order.orderNumber,
       Payment: { PartnerBillingKey: 'billing-key-test-9999' },
       ShipToAddress: { FirstName: 'Jordan', LastName: 'Miller', City: 'Portland', State: 'OR', CountryCode: 'US', PostalCode: '97214' },
-      Items: [{ SKU: SKUS[0], Quantity: 2, ShipCarrierMethodId: 1, Images: [{ Url: 'https://cdn.test.local/art.png', Index: 0 }] }],
+      Items: [{ SKU: SKUS[0], Quantity: 2, ShipCarrierMethodId: 1, Images: [{ Url: 'https://cdn.test.local/art.png', Index: 0, SpaceId: 'WRAP' }] }],
     });
 
     const row = await prisma.vendorOrder.findFirstOrThrow({ where: { orderId: order.id } });

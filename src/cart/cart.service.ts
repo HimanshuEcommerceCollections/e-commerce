@@ -22,7 +22,7 @@ import {
   type CartLine,
   type CartPricingOptions,
 } from './cart-pricing';
-import { assertDesignFits, assertPlainAllowed, loadDesigns } from '../personalize/personalize.service';
+import { assertDesignFits, assertPlainAllowed, loadDesigns, unprintableLines } from '../personalize/personalize.service';
 
 const optionalDesignId = z.preprocess(
   (v) => (v === null || v === '' ? undefined : v),
@@ -254,13 +254,15 @@ export class CartService {
     const lines = mergeLineInputs(items);
     const products = await loadCartProducts(db, lines.map((l) => l.productId));
     const designs = await loadDesigns(db, lines.map((l) => l.designId));
-    return lines.flatMap((l): CartLine[] => {
+    const resolved = lines.flatMap((l): CartLine[] => {
       const product = products.get(l.productId);
       if (!product) return [];
       if (!l.designId) return [{ product, quantity: l.quantity, design: null }];
       const design = designs.get(l.designId);
       return design && design.parentProductId === product.parentId ? [{ product, quantity: l.quantity, design }] : [];
     });
+    const unprintable = await unprintableLines(db, resolved);
+    return resolved.map((l) => (unprintable.has(l) ? { ...l, unprintable: true } : l));
   }
 
   /** No cart means nothing to clear — deliberately doesn't create one. */

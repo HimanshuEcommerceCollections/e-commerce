@@ -1,12 +1,13 @@
-import type { PodDesign, Prisma, PrismaClient } from '@prisma/client';
+import type { PodDesign, Prisma, PrismaClient, VendorProductLink } from '@prisma/client';
 import { z } from 'zod';
 import { DomainError } from '../common/errors';
-import { requiredUuid, ValidationError } from '../common/validation';
+import { optionalUuid, requiredUuid, ValidationError } from '../common/validation';
 import type { Db } from '../db';
 import type { ImageUploadService } from '../product/image-upload.service';
 import type { GootenService, PrintSpec } from '../vendor/gooten/gooten.service';
 import { assertDesignMode, designMode } from './design-mode';
 import { savedPrint } from '../vendor/scalablepress/print-method';
+import { areaFor, GOOTEN, isArea, MIN_PRINT_DPI, printProblem, sizeProblem, vendorSkuOf } from '../vendor/gooten/gooten.artwork';
 
 /**
  * Print-on-demand personalization: a shopper uploads artwork for a vendor
@@ -20,6 +21,8 @@ const placementNumber = z.number().finite().min(-100).max(100);
 
 export const DesignCreateSchema = z.object({
   parentProductId: requiredUuid(),
+  /** The variant designed for. Gooten's print area differs per variant; absent = the one staff loaded. */
+  productId: optionalUuid(),
   printFileUrl: z.string().url().max(2048),
   previewUrl: z.string().url().max(2048),
   /** How the designer left it, for support and re-editing. */
@@ -35,6 +38,10 @@ export const DesignCreateSchema = z.object({
     })
     .default({ scale: 1, x: 0, y: 0 }),
 });
+
+const pixels = z.number().int().min(1).max(20000);
+export const PrintUploadSchema = z.object({ fileSizeBytes: z.number().int().positive(), width: pixels, height: pixels });
+export const PrintUploadDoneSchema = z.object({ storageKey: z.string().min(1).max(500) });
 
 /** Print files smaller than this share of the print area print visibly soft. */
 const LOW_RES_SHARE = 0.5;
@@ -78,15 +85,18 @@ export async function loadDesigns(db: Db, ids: (string | null | undefined)[]): P
  * Checks a cart or order line's design belongs to the line's product and the
  * product still takes personalization. Throws a 400 on `designId`.
  */
-export async function assertDesignFits(db: Db, designId: string, product: { parentId: string }): Promise<PodDesign> {
+export async function assertDesignFits(db: Db, designId: string, product: { parentId: string; sku: string }): Promise<PodDesign> {
   const design = await db.podDesign.findUnique({ where: { id: designId } });
   if (!design || design.parentProductId !== product.parentId) {
     throw new ValidationError({ designId: 'This design is not for this product' });
   }
   const link = await db.vendorProductLink.findUnique({
-    where: { parentProductId: product.parentId }, select: { customizable: true, vendor: true, printSpec: true },
+    where: { parentProductId: product.parentId },
   });
   if (!link?.customizable) throw new ValidationError({ designId: 'This product can no longer be personalized' });
+  if (link.vendor === GOOTEN && printProblem(link, product.sku, designId, design)) {
+    throw new ValidationError({ designId: "This design doesn't fit the option you chose. Create it again for this option." });
+  }
   if (link.vendor === 'SCALABLE_PRESS') {
     if (!link.printSpec) throw new ValidationError({ designId: 'This product has no print area' });
     assertDesignMode(designMode(link.printSpec), design.placement);
@@ -100,19 +110,45 @@ export async function assertDesignFits(db: Db, designId: string, product: { pare
 }
 
 /**
- * A plain (undesigned) line of a personalizable product with no standard
- * artwork could never be printed: refuse it with a 400 on `designId`.
+ * A plain (undesigned) line with no usable standard artwork could never be
+ * printed: refuse it with a 400 on `designId`. For Gooten that holds whether
+ * or not shoppers may personalize the product.
  */
-export async function assertPlainAllowed(db: Db, product: { parentId: string; supplierId?: string | null }): Promise<void> {
+export async function assertPlainAllowed(db: Db, product: { parentId: string; sku: string; supplierId?: string | null }): Promise<void> {
   if (product.supplierId === null) return;
   const link = await db.vendorProductLink.findUnique({
     where: { parentProductId: product.parentId },
-    select: { customizable: true, printFileUrl: true, vendor: true, printSpec: true },
   });
+  if (product.supplierId === GOOTEN) {
+    if (!printProblem(link, product.sku, null)) return;
+    throw new ValidationError({ designId: link?.customizable ? 'Add your design to buy this product' : NOT_PRINTABLE });
+  }
   if (link?.customizable && (!link.printFileUrl ||
       (link.vendor === 'SCALABLE_PRESS' && savedPrint(link.printSpec).printMethod === 'screenprint'))) {
     throw new ValidationError({ designId: 'Add your design to buy this product' });
   }
+}
+
+const NOT_PRINTABLE = "This option can't be ordered right now.";
+
+/**
+ * Cart lines Gooten couldn't print: shown as unavailable, so the
+ * shopper sees it in the cart instead of at payment. Other suppliers are untouched.
+ */
+export async function unprintableLines<T extends { product: { parentId: string; sku: string; supplierId: string | null }; design?: PodDesign | null }>(
+  db: Db,
+  lines: T[],
+): Promise<Set<T>> {
+  const gooten = lines.filter((l) => l.product.supplierId === GOOTEN);
+  if (!gooten.length) return new Set();
+  const links = await db.vendorProductLink.findMany({ where: { parentProductId: { in: [...new Set(gooten.map((l) => l.product.parentId))] } } });
+  const byParent = new Map(links.map((l) => [l.parentProductId, l]));
+  return new Set(
+    gooten.filter((l) => {
+      const link = byParent.get(l.product.parentId) ?? null;
+      return (l.design && !link?.customizable) || printProblem(link, l.product.sku, l.design?.id ?? null, l.design);
+    }),
+  );
 }
 
 export class PersonalizeService {
@@ -123,11 +159,11 @@ export class PersonalizeService {
   ) {}
 
   /** The designer's settings for a product; `enabled: false` when it can't be personalized. */
-  async spec(parentProductId: string) {
+  async spec(parentProductId: string, productId?: string) {
     const link = await this.prisma.vendorProductLink.findFirst({
       where: { parentProductId, parent: { deleted: false } },
-      select: { customizable: true, printSpec: true, vendor: true, printFileUrl: true },
     });
+    if (link?.vendor === GOOTEN) return this.gootenSpec(link, productId);
     const spec = link?.printSpec as PrintSpec | null | undefined;
     if (!link?.customizable || !spec) return { enabled: false as const, parentProductId };
     return {
@@ -147,6 +183,42 @@ export class PersonalizeService {
     };
   }
 
+  /** Gooten: the print area of the variant asked for, or why it can't be bought. */
+  private async gootenSpec(link: VendorProductLink, productId?: string) {
+    const { parentProductId } = link;
+    const spec = link.printSpec as PrintSpec | null;
+    const sku = productId ? await this.variantSku(parentProductId, productId) : null;
+    const vendorSku = sku ? vendorSkuOf(link.skuMap, sku) : spec?.vendorSku;
+    const area = vendorSku ? areaFor(spec, vendorSku) : null;
+    const plainPrints = sku ? !printProblem(link, sku, null) : !!link.printFileUrl;
+    if (!link.customizable || !spec || !isArea(area)) {
+      return { enabled: false as const, parentProductId, ...(plainPrints ? {} : { unavailable: true as const }) };
+    }
+    return {
+      enabled: true as const,
+      parentProductId,
+      productId: productId ?? null,
+      vendor: link.vendor,
+      requiresDesign: !plainPrints,
+      uploadsEnabled: this.images.enabled,
+      maxUploadBytes: 4 * 1024 * 1024,
+      /** Set when print files may go straight to storage (POST /uploads/direct), past the API's size cap. */
+      directUploadBytes: this.images.directMaxFileSizeBytes,
+      minPrintDpi: MIN_PRINT_DPI,
+      printWidth: area.width,
+      printHeight: area.height,
+      dpi: area.dpi,
+      mockupUrl: spec.mockupUrl,
+      area: spec.area,
+    };
+  }
+
+  private async variantSku(parentProductId: string, productId: string): Promise<string> {
+    const variant = await this.prisma.product.findFirst({ where: { id: productId, parentId: parentProductId, deleted: false }, select: { sku: true } });
+    if (!variant) throw new ValidationError({ productId: 'is not an option of this product' });
+    return variant.sku;
+  }
+
   /** Stores one artwork / print / preview image for the designer. */
   async upload(body: Buffer, userId: string | null) {
     const stored = await this.images.store(body, userId);
@@ -164,10 +236,20 @@ export class PersonalizeService {
     const print = await this.ownUpload(input.printFileUrl, 'printFileUrl');
     const preview = await this.ownUpload(input.previewUrl, 'previewUrl');
     if (print.contentType !== 'image/png') throw new ValidationError({ printFileUrl: 'must be a PNG' });
-    // The print file must have the print area's shape, or Gooten would stretch or crop it.
+    // Gooten prints per SKU: check against the variant designed for, and keep its SKU.
+    const vendorSku = link.vendor === GOOTEN && input.productId
+      ? vendorSkuOf(link.skuMap, await this.variantSku(link.parentProductId, input.productId))
+      : spec.vendorSku;
+    const area = link.vendor === GOOTEN ? areaFor(spec, vendorSku) : null;
+    if (area) {
+      const problem = isArea(area) ? sizeProblem(print, area) : area.problem;
+      if (problem) throw new ValidationError({ printFileUrl: `The print file ${problem}` });
+      if (print.id === preview.id) throw new ValidationError({ printFileUrl: 'must be the print file, not the preview' });
+    }
+    // The print file must have the print area's shape, or the supplier would stretch or crop it.
     const want = spec.width / spec.height;
     const got = print.width / print.height;
-    if (Math.abs(got - want) / want > 0.02) {
+    if (!area && Math.abs(got - want) / want > 0.02) {
       throw new ValidationError({ printFileUrl: `must be ${spec.width}×${spec.height} or the same shape` });
     }
 
@@ -186,18 +268,18 @@ export class PersonalizeService {
         printHeight: print.height,
         previewUrl: preview.url,
         placement: (ink ? { ...input.placement, ink } : input.placement) as Prisma.InputJsonValue,
-        vendorSku: spec.vendorSku,
+        vendorSku,
       },
     });
 
     // Gooten's own mockup, in the background: the browser's preview shows meanwhile.
-    if (link.vendor === 'GOOTEN') {
+    if (isArea(area)) {
       void this.gooten
-        .vendorPreview(spec.vendorSku, spec.spaceId, print.url)
+        .vendorPreview(vendorSku, area.spaceId, print.url)
         .then((url) => (url ? this.prisma.podDesign.update({ where: { id: design.id }, data: { vendorPreviewUrl: url.slice(0, 2048) } }) : null))
         .catch(() => undefined);
     }
-    return toDesignSummary(design, spec);
+    return toDesignSummary(design, isArea(area) ? { ...spec, ...area } : spec);
   }
 
   async getDesign(id: string): Promise<DesignSummary> {
@@ -205,9 +287,11 @@ export class PersonalizeService {
     if (!design) throw new DomainError(404, 'Design not found');
     const link = await this.prisma.vendorProductLink.findUnique({
       where: { parentProductId: design.parentProductId },
-      select: { printSpec: true },
+      select: { printSpec: true, vendor: true },
     });
-    return toDesignSummary(design, link?.printSpec as PrintSpec | null);
+    const spec = link?.printSpec as PrintSpec | null;
+    const area = link?.vendor === GOOTEN && design.vendorSku ? areaFor(spec, design.vendorSku) : null;
+    return toDesignSummary(design, spec && isArea(area) ? { ...spec, ...area } : spec);
   }
 
   /** A URL in our storage with its recorded size and type; anything else is a 400. */

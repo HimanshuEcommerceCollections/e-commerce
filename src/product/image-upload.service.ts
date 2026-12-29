@@ -116,7 +116,7 @@ export class ImageUploadService {
    */
   async startDirectUpload(
     file: { contentType: string; fileSizeBytes: number; width: number; height: number },
-    uploadedBy: string,
+    uploadedBy: string | null,
   ): Promise<{ storageKey: string; url: string; maxFileSizeBytes: number } & DirectUploadTarget> {
     const max = this.directMaxFileSizeBytes;
     if (!this.enabled) throw uploadsNotConfigured();
@@ -144,9 +144,10 @@ export class ImageUploadService {
   /**
    * Checks a finished direct upload: the stored file must be a supported image
    * of the declared format and size. A file that isn't is removed. Only the
-   * user who started the upload can finish it.
+   * user who started the upload can finish it (a guest's by any guest, who
+   * would need its random key).
    */
-  async finishDirectUpload(storageKey: string, uploadedBy: string): Promise<StoredImage> {
+  async finishDirectUpload(storageKey: string, uploadedBy: string | null): Promise<StoredImage> {
     const row = await this.prisma.imageUpload.findUnique({ where: { storageKey } });
     if (!row || row.deletedAt || row.uploadedBy !== uploadedBy) throw new DomainError(404, 'Upload not found');
     const body = await this.storage.get(storageKey);
@@ -240,6 +241,7 @@ export class ImageUploadService {
          AND NOT EXISTS (SELECT 1 FROM order_items oi WHERE oi.image_url = iu.url)
          AND NOT EXISTS (SELECT 1 FROM pod_designs d WHERE d.print_file_url = iu.url)
          AND NOT EXISTS (SELECT 1 FROM pod_designs d WHERE d.preview_url = iu.url)
+         AND NOT EXISTS (SELECT 1 FROM vendor_product_links vl WHERE vl.print_file_url = iu.url)
          AND NOT EXISTS (SELECT 1 FROM parent_products pp WHERE pp.lifestyle_image_url = iu.url)
          AND NOT EXISTS (SELECT 1 FROM parent_products pp WHERE pp.size_chart_url = iu.url)
          AND NOT EXISTS (SELECT 1 FROM parent_products pp WHERE pp.infographic_url = iu.url)

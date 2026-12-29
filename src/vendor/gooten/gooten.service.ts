@@ -9,6 +9,22 @@ import { PROVIDERS } from '../../integrations/providers';
 import { recordOrderEvent } from '../../order/order-events';
 import { LIVE_PARENT, vendorProductCounts } from '../../product/live-products';
 import {
+  areaFor,
+  GOOTEN,
+  GOOTEN_SKU_PREFIX,
+  isArea,
+  isDisplayImage,
+  lineArtwork,
+  printProblem,
+  probeArtwork,
+  readArea,
+  sizeProblem,
+  vendorSkuOf,
+  type GootenPrintData,
+  type SkuArea,
+  type SkuAreaResult,
+} from './gooten.artwork';
+import {
   GootenApiError,
   GootenClient,
   type GootenConnection,
@@ -17,14 +33,16 @@ import {
   type GootenVariant,
 } from './gooten.client';
 
-export const VENDOR = 'GOOTEN';
+export const VENDOR = GOOTEN;
 
 export const GOOTEN_CATALOG_SHOW = ['all', 'imported', 'not-imported'] as const;
 export type GootenCatalogShow = (typeof GOOTEN_CATALOG_SHOW)[number];
 /** Print on demand: Gooten makes each unit when ordered, so stock never runs out. */
 export const POD_STOCK = 9999;
-const SKU_PREFIX = 'GT-';
+const SKU_PREFIX = GOOTEN_SKU_PREFIX;
 const CACHE_MS = 15 * 60 * 1000;
+/** Template reads at once: a product can have 100 SKUs, each with its own. */
+const TEMPLATE_CONCURRENCY = 8;
 
 export const SHIP_METHODS = ['STANDARD', 'EXPEDITED', 'OVERNIGHT'] as const;
 type ShipMethod = (typeof SHIP_METHODS)[number];
@@ -61,7 +79,8 @@ export const PrintSpecSchema = z
 export type PrintSpec = z.output<typeof PrintSpecSchema>;
 
 export const GootenLinkUpdateSchema = z.object({
-  printFileUrl: optionalString({ max: 2048 }),
+  /** null or blank removes the print file; absent leaves it. */
+  printFileUrl: z.string().trim().max(2048).nullable().optional(),
   customizable: z.boolean().optional(),
   printSpec: PrintSpecSchema.nullable().optional(),
 });
@@ -80,6 +99,15 @@ const url = (v: string | undefined, field: string) => {
     throw new ValidationError({ [field]: 'must be a valid http(s) URL' });
   }
 };
+
+const NOT_A_MOCKUP = 'This is a product photo or preview. Add the print-ready artwork instead.';
+
+/** Default place on the mockup: centred, 40% of its width, keeping the print's shape (mockups are about square). */
+function defaultPlacement({ width, height }: SkuArea) {
+  const w = 0.4;
+  const h = Math.min(0.6, (w * height) / width);
+  return { x: (1 - w) / 2, y: Math.max(0, (1 - h) / 2 - 0.05), w, h };
+}
 
 const round2 = (n: Prisma.Decimal) => n.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
 
@@ -150,6 +178,7 @@ export class GootenService {
   /** Keyed by recipe ID, so a changed recipe never serves the old catalog. */
   private catalogCache = new Map<string, { at: number; products: GootenProduct[] }>();
   private variantCache = new Map<string, { at: number; variants: GootenVariant[] }>();
+  private areaCache = new Map<string, { at: number; area: SkuAreaResult }>();
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -348,6 +377,8 @@ export class GootenService {
 
     const markup = input.markupPercent ?? new Prisma.Decimal(50);
     const printFileUrl = url(input.printFileUrl, 'printFileUrl');
+    if (printFileUrl && productImages(p).includes(printFileUrl)) throw new ValidationError({ printFileUrl: NOT_A_MOCKUP });
+    const printSpec = printFileUrl ? await this.printData(chosen.map((v) => v.Sku), null, printFileUrl) : null;
     const fallbackImages = productImages(p);
     const texts = productTexts(p);
     const skuMap: Record<string, string> = {};
@@ -404,6 +435,7 @@ export class GootenService {
           parentProductId: created.id,
           skuMap,
           printFileUrl: printFileUrl ?? null,
+          printSpec: printSpec ? (printSpec as unknown as Prisma.InputJsonValue) : undefined,
           markupPercent: markup,
           importedBy: staff.email,
         },
@@ -423,7 +455,7 @@ export class GootenService {
             id: true,
             name: true,
             code: true,
-            variants: { where: { deleted: false }, select: { price: true, cost: true, status: true } },
+            variants: { where: { deleted: false }, select: { sku: true, price: true, cost: true, status: true } },
           },
         },
       },
@@ -445,6 +477,12 @@ export class GootenService {
         printFileUrl: l.printFileUrl,
         customizable: l.customizable,
         printSpec: (l.printSpec as PrintSpec | null) ?? null,
+        /** Variants shoppers can't order because Gooten couldn't print them, and why. */
+        printProblems: l.parent.variants.flatMap((v) => {
+          const area = areaFor(l.printSpec, vendorSkuOf(l.skuMap, v.sku));
+          const problem = l.customizable ? (isArea(area) ? null : area.problem) : printProblem(l, v.sku, null);
+          return problem ? [{ sku: v.sku, problem }] : [];
+        }),
         vendorSkus: [...new Set(Object.values(l.skuMap as Record<string, string>))],
         importedBy: l.importedBy,
         createdAt: l.createdAt,
@@ -455,30 +493,80 @@ export class GootenService {
   async updateLink(id: string, input: z.output<typeof GootenLinkUpdateSchema>) {
     const link = await this.prisma.vendorProductLink.findFirst({ where: { id, vendor: VENDOR } });
     if (!link) throw new ProductNotFoundError(id);
-    const spec = input.printSpec === undefined ? (link.printSpec as PrintSpec | null) : input.printSpec;
-    if (spec && !Object.values(link.skuMap as Record<string, string>).includes(spec.vendorSku)) {
+    const skus = [...new Set(Object.values(link.skuMap as Record<string, string>))];
+    const stored = link.printSpec as GootenPrintData | null;
+    const spec = input.printSpec === undefined ? stored : input.printSpec;
+    if (spec && !skus.includes(spec.vendorSku)) {
       throw new ValidationError({ 'printSpec.vendorSku': 'must be one of this product’s Gooten SKUs' });
     }
     const customizable = input.customizable ?? link.customizable;
     if (customizable && !spec) {
       throw new ValidationError({ customizable: 'load the print area from Gooten before turning on personalization' });
     }
+    const printFileUrl = input.printFileUrl === undefined ? link.printFileUrl : url(input.printFileUrl ?? undefined, 'printFileUrl') ?? null;
+    // Print sizes come from Gooten, not from the form; a file is opened and measured before it is accepted.
+    const printSpec = customizable || printFileUrl ? await this.printData(skus, spec, printFileUrl) : spec;
     const updated = await this.prisma.vendorProductLink.update({
       where: { id },
-      data: {
-        printFileUrl: input.printFileUrl === undefined ? undefined : url(input.printFileUrl, 'printFileUrl') ?? null,
-        customizable,
-        printSpec: input.printSpec === undefined ? undefined : input.printSpec === null ? Prisma.DbNull : (input.printSpec as Prisma.InputJsonValue),
-      },
+      data: { printFileUrl, customizable, printSpec: printSpec ? (printSpec as unknown as Prisma.InputJsonValue) : Prisma.DbNull },
     });
     return { id, printFileUrl: updated.printFileUrl, customizable: updated.customizable, printSpec: updated.printSpec };
+  }
+
+  /** Each SKU's own print area, from Gooten's templates. */
+  private async skuAreas(skus: string[]): Promise<Record<string, SkuAreaResult>> {
+    const { conn, client } = await this.connect();
+    const queue = [...new Set(skus)];
+    const areas: Record<string, SkuAreaResult> = {};
+    const worker = async () => {
+      for (let sku = queue.shift(); sku !== undefined; sku = queue.shift()) {
+        const key = `${conn.recipeId}:${sku}`;
+        const hit = this.areaCache.get(key);
+        if (hit && Date.now() - hit.at < CACHE_MS) {
+          areas[sku] = hit.area;
+          continue;
+        }
+        areas[sku] = readArea(await client.productTemplates(sku));
+        this.areaCache.set(key, { at: Date.now(), area: areas[sku]! });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(TEMPLATE_CONCURRENCY, queue.length) }, worker));
+    return areas;
+  }
+
+  /** The print_spec to store: staff's mockup and placement, Gooten's print areas, and the checked print file. */
+  private async printData(skus: string[], spec: PrintSpec | null, printFileUrl: string | null): Promise<GootenPrintData> {
+    const areas = await this.skuAreas(skus);
+    const vendorSku = spec?.vendorSku ?? skus.find((s) => isArea(areas[s])) ?? skus[0]!;
+    const base = areas[vendorSku]!;
+    if (!isArea(base)) throw new DomainError(409, `${vendorSku} ${base.problem}`);
+    let file: GootenPrintData['file'] = null;
+    if (printFileUrl) {
+      if (printFileUrl === spec?.mockupUrl || (await isDisplayImage(this.prisma, printFileUrl))) {
+        throw new ValidationError({ printFileUrl: NOT_A_MOCKUP });
+      }
+      const found = await probeArtwork(printFileUrl, this.timeoutMs);
+      if ('problem' in found) throw new ValidationError({ printFileUrl: `The print file ${found.problem}` });
+      // Sizes it doesn't fit stay unavailable; it has to fit at least one.
+      const problems = Object.values(areas).map((a) => (isArea(a) ? sizeProblem(found, a) : a.problem));
+      if (problems.every(Boolean)) throw new ValidationError({ printFileUrl: `The print file ${sizeProblem(found, base) ?? problems[0]}` });
+      file = { url: printFileUrl, ...found };
+    }
+    return {
+      mockupUrl: spec?.mockupUrl ?? null,
+      area: spec?.area ?? defaultPlacement(base),
+      ...base,
+      vendorSku,
+      skus: areas,
+      file,
+    };
   }
 
   // ── Personalization (shoppers' own artwork) ──────────────────────────────
 
   /**
    * Reads the print area of one of this product's SKUs from Gooten's
-   * producttemplates: the printed Image layer of the default template's first
+   * producttemplates: the printed Image layer of the default template's
    * space gives the print file's pixel size. The preview area on the mockup is
    * a centred guess that staff adjust; an existing one is kept.
    */
@@ -492,25 +580,12 @@ export class GootenService {
     const sku = vendorSku ?? skus[0];
     if (!sku || !skus.includes(sku)) throw new ValidationError({ vendorSku: 'must be one of this product’s Gooten SKUs' });
 
-    const { client } = await this.connect();
-    const res = await client.productTemplates(sku);
-    const options = (res.Options ?? []).filter((o) => !o.IsArchived);
-    const template = options.find((o) => o.IsDefault) ?? options.find((o) => o.Name === 'Single') ?? options[0];
-    const space = template?.Spaces?.[0];
-    const layer =
-      space?.Layers.find((l) => l.Type === 'Image' && l.IncludeInPrint !== false) ?? space?.Layers.find((l) => l.Type === 'Image');
-    if (!template || !space || !layer) throw new DomainError(409, `Gooten has no print template for ${sku}`);
-    const width = Math.round(layer.X2 - layer.X1);
-    const height = Math.round(layer.Y2 - layer.Y1);
-    if (width < 100 || height < 100) throw new DomainError(409, `Gooten's print area for ${sku} is too small (${width}×${height})`);
+    const found = (await this.skuAreas([sku]))[sku]!;
+    if (!isArea(found)) throw new DomainError(409, `${sku} ${found.problem}`);
 
     const previous = link.printSpec as PrintSpec | null;
-    const mockupUrl = previous?.mockupUrl ?? link.parent.variants[0]?.images[0]?.url ?? template.ImageUrl ?? null;
-    // Default: centred, 40% of the mockup's width, keeping the print aspect ratio (mockups are about square).
-    const w = 0.4;
-    const h = Math.min(0.6, (w * height) / width);
-    const area = previous?.area ?? { x: (1 - w) / 2, y: Math.max(0, (1 - h) / 2 - 0.05), w, h };
-    return { vendorSku: sku, spaceId: space.Id ?? null, width, height, dpi: template.DPI ?? null, mockupUrl, area };
+    const mockupUrl = previous?.mockupUrl ?? link.parent.variants[0]?.images[0]?.url ?? null;
+    return { vendorSku: sku, ...found, mockupUrl, area: previous?.area ?? defaultPlacement(found) };
   }
 
   /**
@@ -556,22 +631,51 @@ export class GootenService {
       .map((i) => {
         const p = byId.get(i.productId)!;
         const link = p.parent.vendorLink;
-        const skuMap = (link?.skuMap ?? {}) as Record<string, string>;
-        const design = i.designId ? designs.get(i.designId) : undefined;
-        const spec = (link?.printSpec as PrintSpec | null) ?? null;
         return {
           item: i,
           productName: p.parent.name,
-          vendorSku: skuMap[p.sku] ?? (p.sku.startsWith(SKU_PREFIX) ? p.sku.slice(SKU_PREFIX.length) : p.sku),
-          // The shopper's own design wins over the product's standard artwork.
-          printFileUrl: design?.printFileUrl ?? link?.printFileUrl ?? null,
-          spaceId: design ? spec?.spaceId ?? null : null,
-          personalized: !!design,
+          vendorSku: vendorSkuOf(link?.skuMap, p.sku),
+          artwork: lineArtwork(link, i.designId, i.designId ? designs.get(i.designId) : null),
           quantity: i.quantity - i.returnedQuantity,
         };
       })
       .filter((l) => l.quantity > 0);
     return { order, lines };
+  }
+
+  /**
+   * The image Gooten gets for each line, checked just before sending: the file
+   * is opened over the web, measured, and matched to that SKU's print area.
+   * Any problem stops the whole order, so nothing is printed wrong.
+   */
+  private async checkedArtwork(lines: Awaited<ReturnType<GootenService['vendorLines']>>['lines']) {
+    const problems: string[] = [];
+    for (const l of lines) if ('problem' in l.artwork) problems.push(`${l.productName}: ${l.artwork.problem}`);
+    const images: GootenOrderRequest['Items'][number]['Images'] = [];
+    if (!problems.length) {
+      const areas = await this.skuAreas(lines.map((l) => l.vendorSku));
+      const urls = [...new Set(lines.flatMap((l) => ('url' in l.artwork ? [l.artwork.url] : [])))];
+      const files = new Map(
+        await Promise.all(
+          urls.map(async (u) => {
+            const found = (await isDisplayImage(this.prisma, u)) ? { problem: 'is a product photo or preview' } : await probeArtwork(u, this.timeoutMs);
+            return [u, found] as const;
+          }),
+        ),
+      );
+      for (const l of lines) {
+        if ('problem' in l.artwork) continue;
+        const area = areas[l.vendorSku]!;
+        const file = files.get(l.artwork.url)!;
+        const problem = !isArea(area) ? `${l.vendorSku} ${area.problem}` : 'problem' in file ? `the print file ${file.problem}` : sizeProblem(file, area);
+        if (problem) problems.push(`${l.productName}: ${problem}`);
+        else images.push({ Url: l.artwork.url, Index: 0, ...(isArea(area) && area.spaceId ? { SpaceId: area.spaceId } : {}) });
+      }
+    }
+    if (problems.length) {
+      throw new DomainError(409, `Not sent to Gooten. Fix the print file first. ${[...new Set(problems)].join('; ')}`.slice(0, 1000));
+    }
+    return images;
   }
 
   /** Orders holding Gooten items, newest first, with what was sent for each. */
@@ -634,10 +738,7 @@ export class GootenService {
     if (already) {
       throw new DomainError(409, `Order ${order.orderNumber} was already sent to Gooten (${already.vendorOrderId})`);
     }
-    const noArt = [...new Set(lines.filter((l) => !l.printFileUrl).map((l) => l.productName))];
-    if (noArt.length) {
-      throw new DomainError(409, `Add a print file on the Gooten products page first: ${noArt.join(', ')}`);
-    }
+    const images = await this.checkedArtwork(lines);
 
     const address = {
       ...splitName(order.shipRecipientName),
@@ -674,12 +775,12 @@ export class GootenService {
     const request: Omit<GootenOrderRequest, 'Payment'> = {
       ShipToAddress: address,
       BillingAddress: address,
-      Items: lines.map((l) => ({
+      Items: lines.map((l, i) => ({
         Quantity: l.quantity,
         SKU: l.vendorSku,
         ShipCarrierMethodId: methodFor(l.vendorSku),
         SourceId: l.item.id,
-        Images: [{ Url: l.printFileUrl!, Index: 0, ...(l.spaceId ? { SpaceId: l.spaceId } : {}) }],
+        Images: [images[i]!],
       })),
       IsInTestMode: conn.testMode,
       SourceId: order.orderNumber,

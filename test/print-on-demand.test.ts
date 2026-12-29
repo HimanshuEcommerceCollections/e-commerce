@@ -24,6 +24,10 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 const realFetch = globalThis.fetch;
 const fakeFetch = async (input: string | URL | Request, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
+  // Print files are opened over the web before they are accepted or sent.
+  if (url.href === 'https://cdn.test.local/standard.png') return new Response(new Uint8Array(png(PRINT_W, PRINT_H)));
+  const stored = storage.keyOf(url.href);
+  if (stored) return new Response(new Uint8Array(storage.objects.get(stored)!));
   if (url.hostname !== 'api.print.io') return realFetch(input, init);
   const path = url.pathname.replace('/api/v/5/source/api/', '');
   const body = init?.body ? JSON.parse(String(init.body)) : undefined;
@@ -116,7 +120,7 @@ const BASE = '/api/admin/vendors/gooten';
 
 describe('print-on-demand personalization', () => {
   it('is off until staff load the print area from Gooten and turn it on', async () => {
-    expect((await request(app).get(`/api/personalize/products/${parentId}`)).body.data).toEqual({ enabled: false, parentProductId: parentId });
+    expect((await request(app).get(`/api/personalize/products/${parentId}`)).body.data).toEqual({ enabled: false, parentProductId: parentId, unavailable: true });
     // Turning it on needs a print area first.
     expect((await as(admin).patch(`${BASE}/products/${linkId}`, { customizable: true })).status).toBe(400);
 
