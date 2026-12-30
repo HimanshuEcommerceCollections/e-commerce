@@ -1,4 +1,5 @@
 import { Prisma, type PodDesign, type Promotion } from '@prisma/client';
+import { isDiscontinued } from '../vendor/discontinued';
 import { displayPhotos } from '../vendor/scalablepress/scalablepress.photos';
 import { money } from '../common/api-response';
 import type { ShippingMethod } from '../common/enums';
@@ -25,7 +26,7 @@ import { toPromoResponse } from '../promo/promotion.service';
 
 export const CART_PRODUCT_INCLUDE = {
   images: { where: { deleted: false }, orderBy: { position: 'asc' } },
-  parent: { select: { brand: true } },
+  parent: { select: { brand: true, vendorLink: { select: { vendor: true } } } },
 } satisfies Prisma.ProductInclude;
 
 export type CartProduct = Prisma.ProductGetPayload<{ include: typeof CART_PRODUCT_INCLUDE }>;
@@ -47,8 +48,9 @@ export async function loadCartProducts(db: Db, ids: string[]): Promise<Map<strin
   return new Map(rows.map((p) => [p.id, p]));
 }
 
-/** Buyable right now: published and with stock (FR-ST-13). */
-export const isPurchasable = (p: Pick<CartProduct, 'status' | 'stockQuantity'>) => p.status === 'ACTIVE' && p.stockQuantity > 0;
+/** Buyable right now: published, with stock (FR-ST-13), and from a vendor we still sell. */
+export const isPurchasable = (p: Pick<CartProduct, 'status' | 'stockQuantity' | 'supplierId' | 'parent'>) =>
+  p.status === 'ACTIVE' && p.stockQuantity > 0 && !isDiscontinued(p);
 
 /** Σ price × qty over the buyable lines: what a promotion's minimum and percentage apply to. */
 export function purchasableSubtotal(lines: CartLine[]): Prisma.Decimal {

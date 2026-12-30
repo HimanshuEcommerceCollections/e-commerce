@@ -1,5 +1,6 @@
 import type { PrismaClient } from '@prisma/client';
 import { toPage, type Pageable } from '../common/pagination';
+import { onSaleSql } from '../vendor/discontinued';
 import { SHOPPER_PRODUCT_INCLUDE, toShopperProduct } from './shopper-product';
 
 /**
@@ -19,7 +20,7 @@ export class BuyAgainService {
           JOIN products p ON p.id = oi.product_id
          WHERE o.user_id = ${userId}::uuid AND o.deleted = false AND oi.deleted = false
            AND o.status IN ('DELIVERED', 'REFUNDED')
-           AND p.deleted = false AND p.status = 'ACTIVE'
+           AND ${onSaleSql()}
          GROUP BY oi.product_id
          ORDER BY MAX(o.created_at) DESC, oi.product_id
          LIMIT ${pageable.size} OFFSET ${pageable.page * pageable.size}`,
@@ -30,7 +31,7 @@ export class BuyAgainService {
           JOIN products p ON p.id = oi.product_id
          WHERE o.user_id = ${userId}::uuid AND o.deleted = false AND oi.deleted = false
            AND o.status IN ('DELIVERED', 'REFUNDED')
-           AND p.deleted = false AND p.status = 'ACTIVE'`,
+           AND ${onSaleSql()}`,
     ]);
     const products = await this.prisma.product.findMany({
       where: { id: { in: rows.map((r) => r.productId) } },

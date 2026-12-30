@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { ValidationError } from '../../common/validation';
+import { assertNoneReactivated } from '../discontinued';
 import { savedPrint } from './print-method';
 import { configuredMode } from './scalablepress.personalization';
 
@@ -32,6 +33,7 @@ export function checkActivation(settings: PrintSettings, uploadsEnabled: boolean
  * Lock the vendor links in stable order to serialize publishing against artwork changes. */
 export async function checkActiveProducts(tx: Prisma.TransactionClient, ids: string[], uploadsEnabled: boolean) {
   if (!ids.length) return;
+  await assertNoneReactivated(tx, ids);
   const links = await tx.$queryRaw<Array<PrintSettings & { parentId: string }>>`
     SELECT parent_product_id AS "parentId", print_file_url AS "printFileUrl", customizable, print_spec AS "printSpec"
     FROM vendor_product_links

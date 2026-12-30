@@ -5,6 +5,7 @@ import { logger } from '../../common/logger';
 import { TX } from '../../db';
 import type { ImageCheckService, UrlCheck } from '../image-check';
 import { NO_STORED_IMAGES, type StoredImages } from '../image-upload.service';
+import { discontinuedMessage, isDiscontinued } from '../../vendor/discontinued';
 import { checkActiveProducts } from '../../vendor/scalablepress/scalablepress.activation';
 import { attributeKeysFor, attributeName } from './attributes';
 import { CodeAssigner, type ParentRef } from './code-assigner';
@@ -633,9 +634,9 @@ async function checkExistingSkus(
  */
 async function rejectParentConflicts(tx: Prisma.TransactionClient, results: RowResult[], merchantId: string, staff: boolean) {
   const codes = [...new Set(results.filter((r) => r.valid && r.parentCode).map((r) => r.parentCode))];
-  const existing = new Map<string, ParentProduct & { category: ProductCategory | null }>();
+  const existing = new Map<string, ParentProduct & { category: ProductCategory | null; vendorLink: { vendor: string } | null }>();
   if (codes.length) {
-    for (const p of await tx.parentProduct.findMany({ where: { code: { in: codes } }, include: { category: true } })) {
+    for (const p of await tx.parentProduct.findMany({ where: { code: { in: codes } }, include: { category: true, vendorLink: { select: { vendor: true } } } })) {
       existing.set(p.code, p);
     }
   }
@@ -644,6 +645,10 @@ async function rejectParentConflicts(tx: Prisma.TransactionClient, results: RowR
   for (const r of results) {
     if (!r.valid || !r.parentCode) continue;
     const parent = existing.get(r.parentCode);
+    if (r.status === 'ACTIVE' && isDiscontinued({ supplierId: r.str(COLUMNS.SUPPLIER_ID), parent: { vendorLink: parent?.vendorLink ?? null } })) {
+      r.reject(discontinuedMessage(r.sku || r.parentCode));
+      continue;
+    }
     if (parent) {
       if (parent.deleted || (!staff && parent.merchantId !== merchantId)) {
         r.reject(`Parent_Product_ID '${r.parentCode}' is already used by another product`);

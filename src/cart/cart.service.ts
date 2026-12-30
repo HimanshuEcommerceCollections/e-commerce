@@ -22,6 +22,7 @@ import {
   type CartLine,
   type CartPricingOptions,
 } from './cart-pricing';
+import { onSale } from '../vendor/discontinued';
 import { assertDesignFits, assertPlainAllowed, loadDesigns } from '../personalize/personalize.service';
 
 const optionalDesignId = z.preprocess(
@@ -317,8 +318,8 @@ export class CartService {
   }
 
   private async validateProduct(productId: string) {
-    const product = await this.prisma.product.findFirst({ where: { id: productId, deleted: false } });
-    if (!product || product.status !== 'ACTIVE') throw new ProductNotAvailableError(productId);
+    const product = await this.prisma.product.findFirst({ where: { id: productId, ...onSale() } });
+    if (!product) throw new ProductNotAvailableError(productId);
     return product;
   }
 

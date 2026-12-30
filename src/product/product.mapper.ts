@@ -6,7 +6,7 @@ import { displayPhotos } from '../vendor/scalablepress/scalablepress.photos';
 /** A product row with everything the responses render. */
 export const PRODUCT_INCLUDE = {
   category: { include: { parent: true } },
-  parent: { include: { category: { include: { parent: true } }, subcategory: true } },
+  parent: { include: { category: { include: { parent: true } }, subcategory: true, vendorLink: { select: { vendor: true } } } },
   images: { where: { deleted: false }, orderBy: { position: 'asc' } },
 } satisfies Prisma.ProductInclude;
 
@@ -19,7 +19,7 @@ export type ParentWithTaxonomy = ParentProduct & {
 
 export type ProductWithRelations = Product & {
   category: CategoryWithParent | null;
-  parent: ParentWithTaxonomy;
+  parent: ParentWithTaxonomy & { vendorLink: { vendor: string } | null };
   images: ProductImage[];
 };
 

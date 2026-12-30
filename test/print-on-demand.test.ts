@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { MemoryStorage, png } from './support/design-images';
+import { discontinuedVendors } from '../src/vendor/discontinued';
 import { harness } from './support/harness';
 
 /**
@@ -10,6 +11,8 @@ import { harness } from './support/harness';
  * preview, saves a design, carts it, checks out; the design's print file is
  * what Gooten receives. Gooten is scripted (no network).
  */
+// These tests cover the adapter for the day Gooten is brought back: off the discontinued list, everything works as before.
+discontinuedVendors.delete('GOOTEN');
 const storage = new MemoryStorage();
 const { app, prisma, fixtures, container } = harness({ storage });
 

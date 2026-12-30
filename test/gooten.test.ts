@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { accountShopping } from './support/account-shopping';
+import { discontinuedVendors } from '../src/vendor/discontinued';
 import { harness } from './support/harness';
 
 /**
@@ -9,6 +10,8 @@ import { harness } from './support/harness';
  * Gooten tab. Gooten itself is scripted (no network): the stub answers with
  * the shapes the live API returns.
  */
+// These tests cover the adapter for the day Gooten is brought back: off the discontinued list, everything works as before.
+discontinuedVendors.delete('GOOTEN');
 const h = harness();
 const { app, prisma, fixtures } = h;
 const shop = accountShopping(h);

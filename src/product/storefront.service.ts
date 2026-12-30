@@ -2,6 +2,7 @@ import { Prisma, type PrismaClient } from '@prisma/client';
 import { money } from '../common/api-response';
 import { ProductNotFoundError } from '../common/errors';
 import { ValidationError } from '../common/validation';
+import { onSaleSql } from '../vendor/discontinued';
 import { attributesOf } from './product.mapper';
 import {
   buildIndex,
@@ -325,7 +326,7 @@ export class StorefrontService {
                ) ORDER BY p.created_at DESC, p.id) AS variants
         FROM products p
         LEFT JOIN sold s ON s.product_id = p.id
-        WHERE p.deleted = false AND p.status = 'ACTIVE'
+        WHERE ${onSaleSql()}
         GROUP BY p.parent_id
       )
       SELECT pp.id::text AS id, pp.code, pp.name, pp.brand, pp.product_type, pp.attributes, pp.featured,

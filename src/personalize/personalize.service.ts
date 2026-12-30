@@ -5,6 +5,7 @@ import { requiredUuid, ValidationError } from '../common/validation';
 import type { Db } from '../db';
 import type { ImageUploadService } from '../product/image-upload.service';
 import type { GootenService, PrintSpec } from '../vendor/gooten/gooten.service';
+import { isDiscontinuedVendor } from '../vendor/discontinued';
 import { assertDesignMode, designMode } from './design-mode';
 import { savedPrint } from '../vendor/scalablepress/print-method';
 
@@ -129,7 +130,7 @@ export class PersonalizeService {
       select: { customizable: true, printSpec: true, vendor: true, printFileUrl: true },
     });
     const spec = link?.printSpec as PrintSpec | null | undefined;
-    if (!link?.customizable || !spec) return { enabled: false as const, parentProductId };
+    if (!link?.customizable || !spec || isDiscontinuedVendor(link.vendor)) return { enabled: false as const, parentProductId };
     return {
       enabled: true as const,
       parentProductId,
@@ -158,7 +159,7 @@ export class PersonalizeService {
       where: { parentProductId: input.parentProductId, parent: { deleted: false } },
     });
     const spec = link?.printSpec as PrintSpec | null | undefined;
-    if (!link?.customizable || !spec) throw new DomainError(409, 'This product cannot be personalized');
+    if (!link?.customizable || !spec || isDiscontinuedVendor(link.vendor)) throw new DomainError(409, 'This product cannot be personalized');
 
     if (link.vendor === 'SCALABLE_PRESS') assertDesignMode(designMode(spec), input.placement);
     const print = await this.ownUpload(input.printFileUrl, 'printFileUrl');
